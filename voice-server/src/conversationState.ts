@@ -1,4 +1,6 @@
 export type ConversationState = {
+  booking_intent_confirmed: boolean;
+  intent_category: "greeting" | "small_talk" | "service_inquiry" | "support_request" | "complaint" | "booking" | "callback" | "handoff" | "opt_out" | "unrelated" | "unknown";
   current_customer_intent: string;
   original_customer_goal: string;
   active_task: "booking" | "lead_qualification" | "callback" | "handoff" | "opt_out" | "general";
@@ -17,6 +19,8 @@ export type ConversationState = {
 
 export function createConversationState(facts: string[] = []): ConversationState {
   return {
+    booking_intent_confirmed: false,
+    intent_category: "unknown",
     current_customer_intent: "unknown",
     original_customer_goal: "unknown",
     active_task: "general",
@@ -40,8 +44,23 @@ export function updateFromUtterance(
 ): ConversationState {
   const text = utterance.toLowerCase();
   const next = { ...state };
+  next.intent_category = "unknown";
 
-  if (/\b(stop calling|do not call|don't call|remove me|unsubscribe|přestaňte volat)\b/.test(text)) {
+  if (/\b(weather|joke|news|sport|politics|election|movie|game|počasí|zprávy|sport|politika|volby|film|hra)\b/.test(text)) {
+    next.intent_category = "unrelated";
+  } else if (/^(hi|hello|hey|good (morning|afternoon|evening)|dobrý den|ahoj|dobré ráno|čau)\b/.test(text)) {
+    next.intent_category = "greeting";
+  } else if (/\b(how are you|what's up|joke|weather|news|capital of|počasí|jak se máš|vtip)\b/.test(text)) {
+    next.intent_category = "small_talk";
+  } else if (/\b(refund|invoice|billing|broken|error|problem|issue|failed|complaint|vrát|faktura|platba|rozbité|chyba|problém|stížnost|nefunguje)\b/.test(text)) {
+    next.intent_category = "complaint";
+  } else if (/(\bhelp\b|\bsupport\b|\bassist|technical|trouble|potřebuji pomoc|podpora|technick|nemohu|nefunguje)\b/.test(text)) {
+    next.intent_category = "support_request";
+  } else if (/\b(service|services|offer|price|pricing|cost|how much|what do you|do you provide|služby|nabízíte|kolik stojí|cen[a-y]|oprava|instalace|údržba)\b/.test(text)) {
+    next.intent_category = "service_inquiry";
+  }
+
+  if (/\b(stop calling|do not call|don't call|remove me|unsubscribe|přestaňte volat|přestaňte mi volat|nevolejte mi|přestaňte volat mi)\b/.test(text)) {
     next.do_not_call_requested = true;
     next.active_task = "opt_out";
   }
@@ -61,6 +80,7 @@ export function updateFromUtterance(
     next.customer_sentiment = "frustrated";
   }
   if (/\b(book|appointment|schedule|rezervovat|objednat|termín)\b/.test(text)) {
+    next.booking_intent_confirmed = /\b(i want to book|please book|book an appointment|make a booking|schedule (an )?appointment|chci si (rezervovat|objednat)|potřebuju (rezervovat|objednat)|chci (rezervovat|objednat)|prosím rezervuj|prosím objednej)\b/.test(text);
     if (state.original_customer_goal === "unknown") {
       next.original_customer_goal = "book_appointment";
     }

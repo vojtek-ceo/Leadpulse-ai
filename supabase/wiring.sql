@@ -251,6 +251,7 @@ declare
 begin
   foreach table_name in array array[
     'organization_integrations',
+    'organization_phone_numbers',
     'agent_configs',
     'leads',
     'consent_audit',
@@ -258,7 +259,9 @@ begin
     'call_idempotency_keys',
     'transcript_turns',
     'availability_slots',
-    'appointments'
+    'appointments',
+    'conversation_sessions',
+    'webhook_idempotency_keys'
   ]
   loop
     policy_name := table_name || '_tenant';

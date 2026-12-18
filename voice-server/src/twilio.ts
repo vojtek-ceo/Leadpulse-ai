@@ -12,6 +12,7 @@ export type TwilioVerification = {
   valid: boolean;
   detail?: string;
   phoneNumberCount?: number;
+  phoneNumbers?: string[];
 };
 
 export async function verifyTwilioCredentials(
@@ -26,7 +27,12 @@ export async function verifyTwilioCredentials(
     );
     await client.keys(credentials.apiKeySid).fetch();
 
-    const phoneNumbers = await client.incomingPhoneNumbers.list({ limit: 100 });
+    const incomingPhoneNumbers = await client.incomingPhoneNumbers.list({ limit: 100 });
+    const phoneNumbers = incomingPhoneNumbers
+      .filter((number) => number.capabilities.voice)
+      .map((number) => number.phoneNumber)
+      .filter((number): number is string =>
+        typeof number === "string" && /^\+[1-9]\d{1,14}$/.test(number));
     if (config.PUBLIC_VOICE_URL && credentials.webhookSigningSecret) {
       if (!/^https:\/\//.test(config.PUBLIC_VOICE_URL)) {
         throw new Error("PUBLIC_VOICE_URL must use HTTPS");
@@ -36,6 +42,7 @@ export async function verifyTwilioCredentials(
     return {
       valid: true,
       phoneNumberCount: phoneNumbers.length,
+      phoneNumbers,
     };
   } catch (error) {
     return {

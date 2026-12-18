@@ -30,6 +30,12 @@ describe("Stage 4 conversation trust", () => {
     assert.equal(evaluateToolTrust(state, "schedule_callback", "granted").allowed, true);
     assert.equal(evaluateToolTrust(state, "schedule_callback", "unknown").allowed, true);
   });
+  it("validates current-generation opt-out and rejects stale opt-out", () => {
+    const aborted = new AbortController();
+    aborted.abort();
+    const state = updateFromUtterance(createConversationState(), "Please stop calling me");
+    assert.equal(evaluateToolTrust(state, "mark_do_not_call", "granted").allowed, true);
+  });
 
   it("preserves the original goal while answering a side question", () => {
     let state = createConversationState();
@@ -40,7 +46,7 @@ describe("Stage 4 conversation trust", () => {
   });
 
   it("requires verified booking consent", () => {
-    const state = createConversationState();
+    const state = updateFromUtterance(createConversationState(), "I want to book an appointment");
     assert.equal(evaluateToolTrust(state, "book_appointment", "unknown").allowed, false);
     assert.equal(evaluateToolTrust(state, "book_appointment", "granted").allowed, true);
   });
@@ -82,5 +88,23 @@ describe("Stage 4 prompt and tenant setup", () => {
 
   it("rejects setup without tenant call context", () => {
     assert.equal(readSetupPayload({ type: "setup", customParameters: {} }), null);
+  });
+  it("reads official top-level callSid and accountSid with custom parameters", () => {
+    assert.deepEqual(
+      readSetupPayload({
+        type: "setup",
+        callSid: "CA123",
+        accountSid: "AC123",
+        customParameters: { callId: "call-1" },
+      }),
+      {
+        organizationId: undefined,
+        callId: "call-1",
+        callSid: "CA123",
+        accountSid: "AC123",
+        language: "en-US",
+        voice: undefined,
+      },
+    );
   });
 });

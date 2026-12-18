@@ -55,11 +55,13 @@ export function evaluateToolTrust(
       reason: "Customer frustration pauses sales and booking actions.",
     };
   }
-  if (toolName === "book_appointment" && consentStatus !== "granted" && consentStatus !== "callback_requested") {
+  if (toolName === "book_appointment" &&
+      (!state.booking_intent_confirmed ||
+       consentStatus !== "granted")) {
     return {
       allowed: false,
       decision: "reject",
-      reason: "Booking requires verified customer consent.",
+      reason: "Booking requires explicit customer intent and granted consent.",
     };
   }
   if (toolName === "save_lead" && consentStatus === "do_not_call") {
@@ -67,6 +69,17 @@ export function evaluateToolTrust(
       allowed: false,
       decision: "reject",
       reason: "Lead data changes are blocked for opted-out customers.",
+    };
+  }
+  if (
+    toolName === "save_lead" &&
+    consentStatus !== "granted" &&
+    consentStatus !== "callback_requested"
+  ) {
+    return {
+      allowed: false,
+      decision: "reject",
+      reason: "Lead qualification requires verified caller consent.",
     };
   }
   if (

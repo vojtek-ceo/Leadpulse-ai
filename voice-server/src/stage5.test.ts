@@ -6,6 +6,9 @@ import { evaluateToolTrust } from "./trust.js";
 import { canBookSlot, canCancelAppointment } from "./bookingGuards.js";
 import { runStaticSecurityChecks } from "./securityCheck.js";
 import { mapTwilioCallStatus, nextSafeCallStatus } from "./telephony.js";
+import { createExecutionTimeout, isCurrentGeneration } from "./conversationRelay.js";
+import { isToolExecutionCurrent } from "./toolLayer.js";
+import { executeTool } from "./toolLayer.js";
 
 describe("Stage 5 Trust and conversation scenarios", () => {
   const cases: Array<[string, string, (state: ReturnType<typeof createConversationState>) => boolean]> = [
@@ -31,7 +34,17 @@ describe("Stage 5 Trust and conversation scenarios", () => {
     assert.equal(evaluateToolTrust(createConversationState(), "book_appointment", "unknown").allowed, false);
   });
   it("allows booking on granted consent", () => {
-    assert.equal(evaluateToolTrust(createConversationState(), "book_appointment", "granted").allowed, true);
+    const state = updateFromUtterance(createConversationState(), "I want to book an appointment");
+    assert.equal(evaluateToolTrust(state, "book_appointment", "granted").allowed, true);
+  });
+  it("rejects callback_requested alone for booking", () => {
+    const state = updateFromUtterance(createConversationState(), "Please call me back tomorrow");
+    assert.equal(evaluateToolTrust(state, "book_appointment", "callback_requested").allowed, false);
+  });
+  it("requires explicit booking intent even with granted consent", () => {
+    assert.equal(evaluateToolTrust(createConversationState(), "book_appointment", "granted").allowed, false);
+    const state = updateFromUtterance(createConversationState(), "I want to book an appointment");
+    assert.equal(evaluateToolTrust(state, "book_appointment", "granted").allowed, true);
   });
   it("blocks callback without explicit callback request", () => {
     assert.equal(evaluateToolTrust(createConversationState(), "schedule_callback", "callback_requested").allowed, false);
@@ -56,6 +69,114 @@ describe("Stage 5 Trust and conversation scenarios", () => {
     state.repeated_question_count = 3;
     assert.equal(state.repeated_question_count >= 3, true);
   });
+  it("blocks stale Gemini generations and interrupted tool calls", () => {
+    assert.equal(isCurrentGeneration(2, 2, false, false), true);
+    assert.equal(isCurrentGeneration(3, 2, false, false), false);
+    assert.equal(isCurrentGeneration(2, 2, true, false), false);
+    assert.equal(isCurrentGeneration(2, 2, false, true), false);
+  });
+  it("rejects stale tool execution context before side effects", () => {
+    const aborted = new AbortController();
+    aborted.abort();
+    const stale = {
+      organizationId: "org-a",
+      callId: "call-a",
+      leadId: "lead-a",
+      isDemo: false,
+      language: "en-US",
+      consentStatus: "granted",
+      state: createConversationState(),
+      executionContext: {
+        sessionId: "call-a",
+        generation: 2,
+        signal: aborted.signal,
+        isCurrent: () => false,
+      },
+    };
+    assert.equal(isToolExecutionCurrent(stale), false);
+  });
+  it("executeTool performs no database mutation for stale DNC or booking context", async () => {
+    const aborted = new AbortController();
+    aborted.abort();
+    const supabase = {
+      from() {
+        throw new Error("Database mutation must not be reached");
+      },
+      rpc() {
+        throw new Error("RPC mutation must not be reached");
+      },
+    };
+    const state = updateFromUtterance(createConversationState(), "Please stop calling me");
+    const result = await executeTool(
+      supabase as never,
+      {} as never,
+      {
+        organizationId: "org-a",
+        callId: "call-a",
+        leadId: "lead-a",
+        isDemo: false,
+        language: "en-US",
+        consentStatus: "granted",
+        state,
+        executionContext: {
+          sessionId: "call-a",
+          generation: 2,
+          signal: aborted.signal,
+          isCurrent: () => false,
+        },
+      },
+      "mark_do_not_call",
+      { source: "conversation", evidenceRef: "call:call-a" },
+    );
+    assert.equal(result.staleExecution, true);
+  });
+  it("executeTool rejects DNC when generation context is missing", async () => {
+    const state = updateFromUtterance(createConversationState(), "Please stop calling me");
+    const supabase = {
+      from() {
+        return {
+          insert: () => Promise.resolve({ error: null }),
+        };
+      },
+    };
+    const result = await executeTool(
+      supabase as never,
+      {} as never,
+      {
+        organizationId: "org-a",
+        callId: "call-a",
+        leadId: "lead-a",
+        isDemo: false,
+        language: "en-US",
+        consentStatus: "granted",
+        state,
+      },
+      "mark_do_not_call",
+      { source: "conversation", evidenceRef: "call:call-a" },
+    );
+    assert.equal(result.allowed, false);
+  });
+  it("clears execution timeout so stale timeout cannot abort a newer session", async () => {
+    const timeout = createExecutionTimeout(20);
+    timeout.clear();
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    assert.equal(timeout.controller.signal.aborted, false);
+  });
+  it("recognizes greeting and small talk without booking intent", () => {
+    const greeting = updateFromUtterance(createConversationState(), "Hello, how are you?");
+    assert.equal(greeting.intent_category, "greeting");
+    assert.equal(greeting.original_customer_goal, "unknown");
+  });
+  it("recognizes service, support and complaint intents", () => {
+    assert.equal(updateFromUtterance(createConversationState(), "Which services do you offer?").intent_category, "service_inquiry");
+    assert.equal(updateFromUtterance(createConversationState(), "I need technical support").intent_category, "support_request");
+    assert.equal(updateFromUtterance(createConversationState(), "My invoice is wrong and I want a refund").intent_category, "complaint");
+  });
+  it("recognizes unrelated questions without changing the original goal", () => {
+    const state = updateFromUtterance(createConversationState(), "What is the weather today?");
+    assert.equal(state.intent_category, "unrelated");
+    assert.equal(state.original_customer_goal, "unknown");
+  });
 });
 
 describe("Stage 5 concurrency and rebooking scenarios", () => {
@@ -74,6 +195,9 @@ describe("Stage 5 concurrency and rebooking scenarios", () => {
   it("allows valid booking", () => assert.equal(canBookSlot(base).allowed, true));
   it("rejects booked slot", () => assert.equal(canBookSlot({ ...base, slotIsBooked: true }).allowed, false));
   it("rejects unknown consent", () => assert.equal(canBookSlot({ ...base, leadConsentStatus: "unknown" }).allowed, false));
+  it("rejects callback_requested as booking consent", () => {
+    assert.equal(canBookSlot({ ...base, leadConsentStatus: "callback_requested" }).allowed, false);
+  });
   it("rejects do-not-call consent", () => assert.equal(canBookSlot({ ...base, leadConsentStatus: "do_not_call" }).allowed, false));
   it("rejects cross-tenant slot", () => assert.equal(canBookSlot({ ...base, slotOrganizationId: "org-b" }).allowed, false));
   it("rejects cross-tenant lead", () => assert.equal(canBookSlot({ ...base, leadOrganizationId: "org-b" }).allowed, false));

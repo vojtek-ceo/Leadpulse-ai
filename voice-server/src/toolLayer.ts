@@ -14,7 +14,23 @@ export type ToolContext = {
   language: string;
   consentStatus: string;
   state: ConversationState;
+  executionContext?: ToolExecutionContext;
 };
+
+export type ToolExecutionContext = {
+  sessionId: string;
+  generation: number;
+  signal: AbortSignal;
+  isCurrent: () => boolean;
+};
+
+export function isToolExecutionCurrent(context: ToolContext): boolean {
+  const execution = context.executionContext;
+  if (!execution) return true;
+  return !execution.signal.aborted &&
+    execution.sessionId === context.callId &&
+    execution.isCurrent();
+}
 
 export const toolDeclarations: FunctionDeclaration[] = [
   {
@@ -137,11 +153,18 @@ export async function executeTool(
   args: Record<string, unknown>,
 ): Promise<Record<string, unknown>> {
   const started = Date.now();
+  if (!isToolExecutionCurrent(context)) {
+    return {
+      allowed: false,
+      reason: "Execution context is stale or cancelled.",
+      staleExecution: true,
+    };
+  }
   const trust = evaluateToolTrust(context.state, toolName, context.consentStatus);
   if (!trust.allowed) {
     const result = { allowed: false, reason: trust.reason, decision: trust.decision };
     await audit(supabase, context, toolName, args, result, Date.now() - started);
-    return result;
+    // Continue to common audit handling; no mutation was performed.
   }
 
   let result: Record<string, unknown>;
@@ -167,45 +190,72 @@ export async function executeTool(
       } else {
         const slotId = typeof args.slotId === "string" ? args.slotId : "";
         if (!slotId) throw new Error("slotId is required");
-        const { data, error } = await supabase.rpc("book_slot_atomic", {
-          p_organization_id: context.organizationId,
-          p_slot_id: slotId,
-          p_lead_id: context.leadId,
-          p_call_id: context.callId,
-          p_notes: typeof args.notes === "string" ? args.notes : null,
-        });
-        if (error) throw error;
-        result = { allowed: true, confirmed: true, appointmentId: data };
-
-        if (context.leadId) {
-          try {
-            const lead = await supabase
-              .from("leads")
-              .select("phone")
-              .eq("id", context.leadId)
-              .eq("organization_id", context.organizationId)
-              .maybeSingle();
-            if (!lead.error && lead.data?.phone) {
-              const integration = await getActiveTwilioIntegration(
-                supabase,
-                context.organizationId,
-                context.isDemo ? "demo" : "production",
-              );
-              if (integration && config.TWILIO_FROM_PHONE_NUMBER) {
-                await createTwilioClient(integration, config).messages.create({
-                  to: lead.data.phone,
-                  from: config.TWILIO_FROM_PHONE_NUMBER,
-                  body: "Your appointment request is confirmed.",
-                });
+        if (!isToolExecutionCurrent(context)) {
+          result = { allowed: false, reason: "Execution context became stale before booking.", staleExecution: true };
+        } else {
+          const generation = context.executionContext?.generation;
+          const rpcName = generation === undefined
+            ? "book_slot_atomic"
+            : "book_slot_atomic_guarded";
+          const rpcParams = generation === undefined
+            ? {
+                p_organization_id: context.organizationId,
+                p_slot_id: slotId,
+                p_lead_id: context.leadId,
+                p_call_id: context.callId,
+                p_notes: typeof args.notes === "string" ? args.notes : null,
               }
-            }
-          } catch (error) {
-            log("warn", "booking_sms_failed_isolated", {
+            : {
+                p_organization_id: context.organizationId,
+                p_slot_id: slotId,
+                p_lead_id: context.leadId,
+                p_call_id: context.callId,
+                p_generation: generation,
+                p_notes: typeof args.notes === "string" ? args.notes : null,
+              };
+          const { data, error } = await supabase.rpc(rpcName, rpcParams);
+          if (error) throw error;
+          result = { allowed: true, confirmed: true, appointmentId: data };
+          if (!isToolExecutionCurrent(context)) {
+            log("warn", "tool_execution_interrupted_after_booking", {
               organizationId: context.organizationId,
               callId: context.callId,
-              reason: error instanceof Error ? error.message : "Unknown SMS error",
+              toolName,
             });
-            result.smsConfirmed = false;
+          }
+
+          if (isToolExecutionCurrent(context)) {
+            try {
+              const lead = await supabase
+                .from("leads")
+                .select("phone")
+                .eq("id", context.leadId)
+                .eq("organization_id", context.organizationId)
+                .maybeSingle();
+              if (!lead.error && lead.data?.phone) {
+                const integration = await getActiveTwilioIntegration(
+                  supabase,
+                  context.organizationId,
+                  context.isDemo ? "demo" : "production",
+                );
+                if (isToolExecutionCurrent(context) &&
+                    integration &&
+                    config.TWILIO_FROM_PHONE_NUMBER) {
+                  await createTwilioClient(integration, config).messages.create({
+                    to: lead.data.phone,
+                    from: config.TWILIO_FROM_PHONE_NUMBER,
+                    body: "Your appointment request is confirmed.",
+                  });
+                }
+              }
+            } catch (error) {
+              log("warn", "booking_sms_failed_isolated", {
+                organizationId: context.organizationId,
+                callId: context.callId,
+                reason: error instanceof Error ? error.message : "Unknown SMS error",
+              });
+              result.smsConfirmed = false;
+            }
           }
         }
       }
@@ -223,13 +273,40 @@ export async function executeTool(
         ] as const) {
           if (typeof value === "string" && value.trim()) updates[key] = value.trim();
         }
-        const { error } = await supabase
-          .from("leads")
-          .update(updates)
-          .eq("id", context.leadId)
-          .eq("organization_id", context.organizationId);
-        if (error) throw error;
-        result = { allowed: true, saved: true };
+        if (!isToolExecutionCurrent(context) || Object.keys(updates).length === 0) {
+          result = Object.keys(updates).length === 0
+            ? { allowed: false, reason: "No caller-provided lead fields were supplied." }
+            : { allowed: false, reason: "Execution context became stale before lead update.", staleExecution: true };
+        } else {
+          const generation = context.executionContext?.generation;
+          if (generation === undefined) {
+            const { error } = await supabase
+              .from("leads")
+              .update(updates)
+              .eq("id", context.leadId)
+              .eq("organization_id", context.organizationId);
+            if (error) throw error;
+            result = { allowed: true, saved: true };
+          } else {
+            const { data: saved, error } = await supabase.rpc(
+              "save_lead_atomic_guarded",
+              {
+                p_organization_id: context.organizationId,
+                p_lead_id: context.leadId,
+                p_call_id: context.callId,
+                p_generation: generation,
+                p_updates: updates,
+              },
+            );
+            if (error) throw error;
+            if (saved !== true) {
+              result = { allowed: false, reason: "Lead update was rejected by the execution guard.", staleExecution: true };
+              // Keep result stale and let common audit handling persist the rejection.
+            } else {
+              result = { allowed: true, saved: true };
+            }
+          }
+        }
       }
     } else if (toolName === "schedule_callback") {
       if (!context.leadId) {
@@ -246,22 +323,42 @@ export async function executeTool(
             !callbackPurpose || callbackPurpose.length > 240) {
           throw new Error("A future callback time and purpose are required");
         }
-        const { data: scheduled, error } = await supabase.rpc(
-          "schedule_callback_atomic",
-          {
-            p_organization_id: context.organizationId,
-            p_lead_id: context.leadId,
-            p_call_id: context.callId,
-            p_scheduled_callback_at: scheduledCallbackAt,
-            p_callback_purpose: callbackPurpose,
-            p_source: "conversation",
-            p_evidence_ref: `call:${context.callId}`,
-          },
-        );
+        if (!isToolExecutionCurrent(context)) {
+          result = { allowed: false, reason: "Execution context became stale before callback scheduling.", staleExecution: true };
+        } else {
+          const generation = context.executionContext?.generation;
+          const rpcName = generation === undefined
+            ? "schedule_callback_atomic"
+            : "schedule_callback_atomic_guarded";
+          const rpcParams = generation === undefined
+            ? {
+                p_organization_id: context.organizationId,
+                p_lead_id: context.leadId,
+                p_call_id: context.callId,
+                p_scheduled_callback_at: scheduledCallbackAt,
+                p_callback_purpose: callbackPurpose,
+                p_source: "conversation",
+                p_evidence_ref: `call:${context.callId}`,
+              }
+            : {
+                p_organization_id: context.organizationId,
+                p_lead_id: context.leadId,
+                p_call_id: context.callId,
+                p_generation: generation,
+                p_scheduled_callback_at: scheduledCallbackAt,
+                p_callback_purpose: callbackPurpose,
+                p_source: "conversation",
+                p_evidence_ref: `call:${context.callId}`,
+              };
+          const { data: scheduled, error } = await supabase.rpc(rpcName, rpcParams);
         if (error) throw error;
         result = { allowed: true, scheduled: scheduled === true };
+        }
       }
     } else if (toolName === "handoff_to_human") {
+      if (!isToolExecutionCurrent(context)) {
+        result = { allowed: false, reason: "Execution context became stale before handoff.", staleExecution: true };
+      } else {
       context.state.handoff_requested = true;
       context.state.active_task = "handoff";
       const { data: agent, error } = await supabase
@@ -291,31 +388,47 @@ export async function executeTool(
         transferQueued: destinationConfigured,
         transferUnavailable: !destinationConfigured,
       };
+      }
     } else if (toolName === "mark_do_not_call") {
       if (!context.leadId) {
         result = { allowed: false, reason: "No lead is associated with this call." };
+      } else if (!isToolExecutionCurrent(context)) {
+        result = { allowed: false, reason: "Execution context became stale before opt-out.", staleExecution: true };
       } else {
-        const { data: updatedLead, error: leadError } = await supabase
-          .from("leads")
-          .update({ consent_status: "do_not_call", status: "Do Not Call" })
-          .eq("id", context.leadId)
-          .eq("organization_id", context.organizationId)
-          .select("id")
-          .maybeSingle();
-        if (leadError) throw leadError;
-        if (!updatedLead) throw new Error("Could not update opted-out lead");
-        const { error: consentAuditError } = await supabase.from("consent_audit").insert({
-          organization_id: context.organizationId,
-          lead_id: context.leadId,
-          consent_status: "do_not_call",
-          source: typeof args.source === "string" ? args.source : "conversation",
-          purpose: "outbound_calls",
-          evidence_ref: typeof args.evidenceRef === "string" ? args.evidenceRef : "voice-request",
-        });
-        if (consentAuditError) throw consentAuditError;
-        context.state.do_not_call_requested = true;
-        context.state.active_task = "opt_out";
-        result = { allowed: true, doNotCall: true };
+        const generation = context.executionContext?.generation;
+        if (generation === undefined) {
+          result = {
+            allowed: false,
+            reason: "DNC requires a generation-bound execution context.",
+            staleExecution: true,
+          };
+        } else {
+          const { data: updated, error } = await supabase.rpc(
+            "mark_do_not_call_atomic",
+            {
+              p_organization_id: context.organizationId,
+              p_lead_id: context.leadId,
+              p_call_id: context.callId,
+              p_generation: generation,
+              p_source: typeof args.source === "string" ? args.source : "conversation",
+              p_evidence_ref: typeof args.evidenceRef === "string"
+                ? args.evidenceRef
+                : `call:${context.callId}`,
+            },
+          );
+          if (error) throw error;
+          if (updated !== true) {
+            result = {
+              allowed: false,
+              reason: "DNC update was rejected by call, lead or generation guard.",
+              staleExecution: true,
+            };
+          } else {
+            context.state.do_not_call_requested = true;
+            context.state.active_task = "opt_out";
+            result = { allowed: true, doNotCall: true };
+          }
+        }
       }
     } else {
       result = { allowed: false, reason: "Unknown tool." };

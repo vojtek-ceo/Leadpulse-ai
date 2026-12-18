@@ -15,13 +15,16 @@ import { log } from "./logger.js";
 import { buildFunctionResponseTurn } from "./geminiTools.js";
 
 type RelaySetup = {
-  organizationId: string;
+  organizationId?: string;
   callId: string;
+  callSid?: string;
+  accountSid?: string;
   language: string;
   voice?: string;
 };
 
 type Session = {
+  socket: WebSocket;
   organizationId: string;
   callId: string;
   leadId: string | null;
@@ -33,6 +36,8 @@ type Session = {
   history: Content[];
   generation: number;
   interrupted: boolean;
+  abortController: AbortController | null;
+  recentPrompts: Set<string>;
 };
 
 const sessions = new Map<string, Session>();
@@ -53,15 +58,73 @@ export function readSetupPayload(message: Record<string, unknown>): RelaySetup |
     : typeof parameters.call_id === "string"
       ? parameters.call_id
       : "";
+  const setupCallSid = typeof parameters.callSid === "string"
+    ? parameters.callSid
+    : typeof message.callSid === "string"
+      ? message.callSid
+      : "";
+  const accountSid = typeof parameters.accountSid === "string"
+    ? parameters.accountSid
+    : typeof message.accountSid === "string"
+      ? message.accountSid
+      : "";
   const language = typeof parameters.language === "string" ? parameters.language : "en-US";
   const voice = typeof parameters.voice === "string" ? parameters.voice : undefined;
-  if (!organizationId || !callId) return null;
-  return { organizationId, callId, language, voice };
+  if (!callId && !setupCallSid) return null;
+  return {
+    organizationId: organizationId || undefined,
+    callId: callId || setupCallSid,
+    language,
+    voice,
+    ...(setupCallSid ? { callSid: setupCallSid } : {}),
+    ...(accountSid ? { accountSid } : {}),
+  };
 }
 
 function sendText(socket: WebSocket, token: string, last = false) {
   if (socket.readyState !== socket.OPEN) return;
   socket.send(JSON.stringify({ type: "text", token, last }));
+}
+
+export function isCurrentGeneration(
+  sessionGeneration: number,
+  generation: number,
+  interrupted: boolean,
+  aborted: boolean,
+): boolean {
+  return !interrupted && !aborted && sessionGeneration === generation;
+}
+
+export function createExecutionTimeout(milliseconds = 25_000) {
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), milliseconds);
+  timeout.unref();
+  return {
+    controller,
+    clear: () => clearTimeout(timeout),
+  };
+}
+
+export function cleanupConversationRelaySocket(
+  socket: WebSocket,
+  supabase?: SupabaseClient,
+) {
+  const session = socketSessions.get(socket);
+  if (!session) return;
+  session.generation += 1;
+  session.interrupted = true;
+  session.abortController?.abort();
+  if (supabase) {
+    void supabase.rpc("set_conversation_generation", {
+      p_organization_id: session.organizationId,
+      p_call_id: session.callId,
+      p_generation: session.generation,
+      p_interrupted: true,
+    });
+  }
+  if (sessions.get(session.callId) === session) {
+    sessions.delete(session.callId);
+  }
 }
 
 export async function handleConversationRelay(
@@ -86,26 +149,77 @@ export async function handleConversationRelay(
       socket.close(1008, "Missing tenant call context");
       return;
     }
+    if (socketSessions.has(socket)) {
+      socket.close(1008, "Duplicate setup");
+      return;
+    }
 
     try {
       const { data: call, error: callError } = await supabase
         .from("calls")
         .select("id, organization_id, lead_id, call_sid, language, is_demo")
         .eq("id", setup.callId)
-        .eq("organization_id", setup.organizationId)
         .maybeSingle();
       if (callError || !call) {
         socket.close(1008, "Call context rejected");
         return;
       }
+      if (setup.organizationId && setup.organizationId !== call.organization_id) {
+        socket.close(1008, "Call tenant mismatch");
+        return;
+      }
+      if (setup.callSid && call.call_sid && setup.callSid !== call.call_sid) {
+        socket.close(1008, "CallSid tenant mismatch");
+        return;
+      }
+      const organizationId = call.organization_id;
       const locale = localeSchema.parse(setup.language || call.language);
       const voice = setup.voice ? voiceSchema.parse(setup.voice) : null;
 
       const mode = call.is_demo ? "demo" : "production";
+      if (setup.accountSid) {
+        const { data: twilioIntegration, error: twilioError } = await supabase
+          .from("organization_integrations")
+          .select("account_sid")
+          .eq("organization_id", organizationId)
+          .eq("provider", "twilio")
+          .eq("mode", mode)
+          .eq("status", "connected")
+          .is("revoked_at", null)
+          .maybeSingle();
+        if (twilioError || !twilioIntegration ||
+            twilioIntegration.account_sid !== setup.accountSid) {
+          socket.close(1008, "Account context rejected");
+          return;
+        }
+      }
+      const { error: generationError } = await supabase.rpc(
+        "set_conversation_generation",
+        {
+          p_organization_id: organizationId,
+          p_call_id: setup.callId,
+          p_generation: 0,
+          p_interrupted: false,
+        },
+      );
+      if (generationError) {
+        socket.close(1011, "Could not initialize conversation execution state");
+        return;
+      }
+      const { data: persistedSession, error: persistedSessionError } = await supabase
+        .from("conversation_sessions")
+        .select("generation, interrupted")
+        .eq("organization_id", organizationId)
+        .eq("call_id", setup.callId)
+        .maybeSingle();
+      if (persistedSessionError || !persistedSession) {
+        socket.close(1011, "Could not recover conversation execution state");
+        return;
+      }
       const { data: geminiIntegration, error: geminiError } = await supabase
         .from("organization_integrations")
         .select("encrypted_secret, status")
-        .eq("organization_id", setup.organizationId)
+        .eq("organization_id", organizationId)
         .eq("provider", "gemini")
         .eq("mode", mode)
         .eq("status", "connected")
@@ -120,21 +234,21 @@ export async function handleConversationRelay(
         supabase
           .from("organizations")
           .select("name, is_demo")
-          .eq("id", setup.organizationId)
+          .eq("id", organizationId)
           .maybeSingle(),
         supabase
           .from("agent_configs")
           .select("agent_name, welcome_greeting, allowed_facts_json")
-          .eq("organization_id", setup.organizationId)
+          .eq("organization_id", organizationId)
           .eq("language", locale)
           .eq("is_active", true)
           .maybeSingle(),
         call.lead_id
           ? supabase
               .from("leads")
-              .select("consent_status, callback_purpose")
+              .select("consent_status, callback_purpose, status")
               .eq("id", call.lead_id)
-              .eq("organization_id", setup.organizationId)
+              .eq("organization_id", organizationId)
               .maybeSingle()
           : Promise.resolve({ data: null, error: null }),
       ]);
@@ -143,6 +257,18 @@ export async function handleConversationRelay(
           organizationResult.data.is_demo !== call.is_demo ||
           (organizationResult.data.is_demo && config.APP_ENV === "production")) {
         socket.close(1008, "Organization demo boundary rejected");
+        return;
+      }
+      if (agentResult.error) {
+        socket.close(1008, "Agent configuration unavailable");
+        return;
+      }
+      if (!agentResult.data) {
+        socket.close(1008, "Active agent configuration not found");
+        return;
+      }
+      if (leadResult.error) {
+        socket.close(1008, "Lead context unavailable");
         return;
       }
 
@@ -157,19 +283,32 @@ export async function handleConversationRelay(
         state.original_customer_goal = "requested_callback";
         state.active_task = "callback";
       }
+      let consentStatus = leadResult.data?.consent_status ?? "unknown";
+      if (leadResult.data?.status === "Do Not Call") consentStatus = "do_not_call";
       const session: Session = {
-        organizationId: setup.organizationId,
+        socket,
+        organizationId,
         callId: setup.callId,
         leadId: call.lead_id,
         isDemo: call.is_demo,
         language: locale,
         voice,
-        consentStatus: leadResult.data?.consent_status ?? "unknown",
+        consentStatus,
         state,
         history: [],
-        generation: 0,
+        generation: persistedSession.generation,
         interrupted: false,
+        abortController: null,
+        recentPrompts: new Set<string>(),
       };
+      const existingSession = sessions.get(setup.callId);
+      if (existingSession && existingSession !== session) {
+        existingSession.generation += 1;
+        existingSession.abortController?.abort();
+        if (existingSession.socket.readyState === existingSession.socket.OPEN) {
+          existingSession.socket.close(1012, "Call reconnected");
+        }
+      }
       sessions.set(setup.callId, session);
       socketSessions.set(socket, session);
 
@@ -177,7 +316,7 @@ export async function handleConversationRelay(
         "Hello. How can I help you today?";
       sendText(socket, greeting, true);
       log("info", "conversation_relay_setup", {
-        organizationId: setup.organizationId,
+        organizationId,
         callId: setup.callId,
         language: locale,
         isDemo: call.is_demo,
@@ -200,6 +339,18 @@ export async function handleConversationRelay(
   if (type === "interrupt") {
     session.generation += 1;
     session.interrupted = true;
+    session.abortController?.abort();
+    void supabase.rpc("set_conversation_generation", {
+      p_organization_id: session.organizationId,
+      p_call_id: session.callId,
+      p_generation: session.generation,
+      p_interrupted: true,
+    }).then(({ error }) => {
+      if (error) log("warn", "conversation_generation_interrupt_persist_failed", {
+        organizationId: session.organizationId,
+        callId: session.callId,
+      });
+    });
     const partialUtterance = typeof message.utteranceUntilInterrupt === "string"
       ? message.utteranceUntilInterrupt.trim()
       : "";
@@ -222,7 +373,15 @@ export async function handleConversationRelay(
     return;
   }
   if (type === "stop") {
-    sessions.delete(session.callId);
+    session.generation += 1;
+    session.abortController?.abort();
+    void supabase.rpc("set_conversation_generation", {
+      p_organization_id: session.organizationId,
+      p_call_id: session.callId,
+      p_generation: session.generation,
+      p_interrupted: true,
+    });
+    if (sessions.get(session.callId) === session) sessions.delete(session.callId);
     return;
   }
   if (type === "dtmf") {
@@ -240,6 +399,13 @@ export async function handleConversationRelay(
         ? message.transcript
         : "";
   if (!utterance.trim()) return;
+  if (message.last === false ||
+      message.turnState === "start" ||
+      message.turnState === "interim") return;
+  const promptKey = `${utterance.trim().toLowerCase()}:${String(message.last ?? "true")}`;
+  if (session.recentPrompts.has(promptKey)) return;
+  session.recentPrompts.add(promptKey);
+  setTimeout(() => session.recentPrompts.delete(promptKey), 2500).unref();
   await processPrompt(socket, config, supabase, session, utterance.trim(), undefined);
 }
 
@@ -254,9 +420,41 @@ async function processPrompt(
   session.state = updateFromUtterance(session.state, utterance);
   session.interrupted = false;
   const generation = ++session.generation;
+  session.abortController?.abort();
+  const executionTimeout = createExecutionTimeout();
+  const abortController = executionTimeout.controller;
+  session.abortController = abortController;
   onStateChange?.(session.state);
 
+  const { error: statePersistenceError } = await supabase.rpc(
+    "set_conversation_state",
+    {
+      p_organization_id: session.organizationId,
+      p_call_id: session.callId,
+      p_generation: generation,
+      p_interrupted: false,
+      p_state_json: session.state,
+    },
+  );
+  if (statePersistenceError) {
+    executionTimeout.clear();
+    log("error", "conversation_state_persist_failed", {
+      organizationId: session.organizationId,
+      callId: session.callId,
+      generation,
+    });
+    sendText(socket, session.language === "cs-CZ"
+      ? "Mohu pomoci, ale spojení není stabilní."
+      : "I can help, but the call context is temporarily unavailable.", true);
+    return;
+  }
+
+  try {
   if (session.state.do_not_call_requested) {
+    if (!isCurrentGeneration(session.generation, generation, session.interrupted, abortController.signal.aborted)) {
+      executionTimeout.clear();
+      return;
+    }
     await executeTool(
       supabase,
       config,
@@ -268,13 +466,32 @@ async function processPrompt(
         language: session.language,
         consentStatus: session.consentStatus,
         state: session.state,
+        executionContext: {
+          sessionId: session.callId,
+          generation,
+          signal: abortController.signal,
+          isCurrent: () => isCurrentGeneration(
+            session.generation,
+            generation,
+            session.interrupted,
+            abortController.signal.aborted,
+          ),
+        },
       },
       "mark_do_not_call",
       { source: "conversation", evidenceRef: `call:${session.callId}` },
     );
-    sendText(socket, session.language === "cs-CZ"
-      ? "Rozumím. Už vás nebudeme znovu kontaktovat."
-      : "Understood. We will not call you again.", true);
+    if (isCurrentGeneration(
+      session.generation,
+      generation,
+      session.interrupted,
+      abortController.signal.aborted,
+    )) {
+      sendText(socket, session.language === "cs-CZ"
+        ? "Rozumím. Už vás nebudeme znovu kontaktovat."
+        : "Understood. We will not call you again.", true);
+    }
+    executionTimeout.clear();
     return;
   }
 
@@ -288,6 +505,7 @@ async function processPrompt(
     .is("revoked_at", null)
     .maybeSingle();
   if (error || !integration?.encrypted_secret) {
+    executionTimeout.clear();
     sendText(socket, session.language === "cs-CZ"
       ? "Mohu vám pomoci trochu později."
       : "I am unable to process that right now.", true);
@@ -330,7 +548,6 @@ async function processPrompt(
     interrupted: false,
   });
 
-  try {
     let emitted = "";
     let completed = false;
     for (let toolRound = 0; toolRound < 4; toolRound += 1) {
@@ -340,6 +557,7 @@ async function processPrompt(
         config: {
           systemInstruction,
           tools: [{ functionDeclarations: toolDeclarations }],
+          abortSignal: abortController.signal,
         },
       });
 
@@ -347,7 +565,12 @@ async function processPrompt(
       const calls: FunctionCall[] = [];
       const seenCalls = new Set<string>();
       for await (const chunk of stream) {
-        if (session.generation !== generation || session.interrupted) break;
+        if (!isCurrentGeneration(
+          session.generation,
+          generation,
+          session.interrupted,
+          abortController.signal.aborted,
+        )) break;
         const parts = chunk.candidates?.[0]?.content?.parts ?? [];
         for (const part of parts) {
           if (part.functionCall) {
@@ -365,13 +588,23 @@ async function processPrompt(
         if (calls.length > 0) continue;
 
         const text = chunk.text;
-        if (text) {
+        if (text && isCurrentGeneration(
+          session.generation,
+          generation,
+          session.interrupted,
+          abortController.signal.aborted,
+        )) {
           emitted += text;
           sendText(socket, text, false);
         }
       }
 
-      if (session.generation !== generation || session.interrupted) return;
+      if (!isCurrentGeneration(
+        session.generation,
+        generation,
+        session.interrupted,
+        abortController.signal.aborted,
+      )) return;
       if (calls.length === 0) {
         if (emitted) {
           session.history.push({ role: "model", parts: [{ text: emitted }] });
@@ -383,6 +616,12 @@ async function processPrompt(
       session.history.push({ role: "model", parts: modelParts });
       const results: Record<string, unknown>[] = [];
       for (const call of calls) {
+        if (!isCurrentGeneration(
+          session.generation,
+          generation,
+          session.interrupted,
+          abortController.signal.aborted,
+        )) return;
         const context: ToolContext = {
           organizationId: session.organizationId,
           callId: session.callId,
@@ -419,7 +658,12 @@ async function processPrompt(
       );
     }
 
-    if (session.generation === generation && !session.interrupted) {
+    if (isCurrentGeneration(
+      session.generation,
+      generation,
+      session.interrupted,
+      abortController.signal.aborted,
+    )) {
       if (!completed) {
         emitted += session.language === "cs-CZ"
           ? "Omlouvám se, tento krok se nepodařilo dokončit. Mohu vám nabídnout lidskou pomoc."
@@ -446,10 +690,17 @@ async function processPrompt(
       callId: session.callId,
       reason: error instanceof Error ? error.message : "Unknown Gemini error",
     });
-    if (session.generation === generation && !session.interrupted) {
+    if (isCurrentGeneration(
+      session.generation,
+      generation,
+      session.interrupted,
+      abortController.signal.aborted,
+    )) {
       sendText(socket, session.language === "cs-CZ"
         ? "Mám přerušení spojení. Mohu to zkusit znovu."
         : "I hit a temporary issue. I can try again.", true);
     }
+  } finally {
+    executionTimeout.clear();
   }
 }

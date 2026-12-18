@@ -81,6 +81,37 @@ create trigger organization_integrations_set_updated_at
 before update on public.organization_integrations
 for each row execute function public.set_updated_at();
 
+create table if not exists public.organization_phone_numbers (
+  id uuid primary key default gen_random_uuid(),
+  organization_id uuid not null,
+  phone_number text not null,
+  twilio_integration_id uuid not null,
+  is_active boolean not null default true,
+  created_at timestamptz not null default timezone('utc', now()),
+  updated_at timestamptz not null default timezone('utc', now()),
+  constraint organization_phone_numbers_e164_check
+    check (phone_number ~ '^[+][1-9][0-9]{1,14}$'),
+  constraint organization_phone_numbers_org_integration_fk
+    foreign key (twilio_integration_id, organization_id)
+    references public.organization_integrations(id, organization_id)
+    on delete restrict,
+  constraint organization_phone_numbers_org_fk
+    foreign key (organization_id)
+    references public.organizations(id)
+    on delete cascade
+);
+create unique index if not exists organization_phone_numbers_phone_unique
+  on public.organization_phone_numbers (phone_number);
+create index if not exists organization_phone_numbers_org_idx
+  on public.organization_phone_numbers (organization_id);
+create index if not exists organization_phone_numbers_active_idx
+  on public.organization_phone_numbers (phone_number, is_active)
+  where is_active = true;
+drop trigger if exists organization_phone_numbers_set_updated_at on public.organization_phone_numbers;
+create trigger organization_phone_numbers_set_updated_at
+before update on public.organization_phone_numbers
+for each row execute function public.set_updated_at();
+
 create table if not exists public.integration_audit_logs (
   id uuid primary key default gen_random_uuid(),
   organization_id uuid not null references public.organizations(id) on delete restrict,
@@ -239,12 +270,34 @@ create table if not exists public.calls (
 create unique index if not exists calls_org_call_sid_unique
   on public.calls (organization_id, call_sid)
   where call_sid is not null;
+create unique index if not exists calls_call_sid_unique
+  on public.calls (call_sid)
+  where call_sid is not null;
 create index if not exists calls_org_status_idx
   on public.calls (organization_id, status);
 drop trigger if exists calls_set_updated_at on public.calls;
 create trigger calls_set_updated_at
 before update on public.calls
 for each row execute function public.set_updated_at();
+
+create table if not exists public.conversation_sessions (
+  organization_id uuid not null,
+  call_id uuid not null,
+  generation bigint not null default 0,
+  interrupted boolean not null default false,
+  state_json jsonb not null default '{}'::jsonb,
+  created_at timestamptz not null default timezone('utc', now()),
+  updated_at timestamptz not null default timezone('utc', now()),
+  constraint conversation_sessions_state_object_check
+    check (jsonb_typeof(state_json) = 'object'),
+  constraint conversation_sessions_org_call_fk
+    foreign key (call_id, organization_id)
+    references public.calls(id, organization_id)
+    on delete cascade,
+  constraint conversation_sessions_org_call_unique
+    unique (organization_id, call_id)
+);
+alter table public.conversation_sessions enable row level security;
 
 create table if not exists public.call_idempotency_keys (
   id uuid primary key default gen_random_uuid(),
@@ -417,6 +470,31 @@ create index if not exists trust_events_org_created_idx
 create index if not exists trust_events_call_idx
   on public.trust_events (call_id);
 
+create table if not exists public.webhook_idempotency_keys (
+  id uuid primary key default gen_random_uuid(),
+  organization_id uuid not null references public.organizations(id) on delete cascade,
+  call_id uuid not null,
+  event_key text not null,
+  event_type text not null,
+  state text not null default 'in_progress',
+  response_json jsonb not null default '{}'::jsonb,
+  created_at timestamptz not null default timezone('utc', now()),
+  updated_at timestamptz not null default timezone('utc', now()),
+  constraint webhook_idempotency_call_org_fk
+    foreign key (call_id, organization_id)
+    references public.calls(id, organization_id)
+    on delete cascade,
+  constraint webhook_idempotency_state_check
+    check (state in ('in_progress', 'completed', 'failed', 'abandoned')),
+  constraint webhook_idempotency_response_object_check
+    check (jsonb_typeof(response_json) = 'object'),
+  constraint webhook_idempotency_org_call_key_unique
+    unique (organization_id, call_id, event_key)
+);
+create index if not exists webhook_idempotency_org_type_idx
+  on public.webhook_idempotency_keys (organization_id, event_type);
+alter table public.webhook_idempotency_keys enable row level security;
+
 alter table public.trust_events
   drop constraint if exists trust_events_organization_id_fkey;
 alter table public.trust_events
@@ -553,6 +631,7 @@ grant execute on function public.create_organization_for_current_user(text, text
 alter table public.organizations enable row level security;
 alter table public.organization_members enable row level security;
 alter table public.organization_integrations enable row level security;
+alter table public.organization_phone_numbers enable row level security;
 alter table public.integration_audit_logs enable row level security;
 alter table public.agent_configs enable row level security;
 alter table public.leads enable row level security;
@@ -562,6 +641,8 @@ alter table public.call_idempotency_keys enable row level security;
 alter table public.transcript_turns enable row level security;
 alter table public.availability_slots enable row level security;
 alter table public.appointments enable row level security;
+alter table public.conversation_sessions enable row level security;
+alter table public.webhook_idempotency_keys enable row level security;
 alter table public.tool_executions enable row level security;
 alter table public.trust_events enable row level security;
 
@@ -604,6 +685,7 @@ declare
 begin
   foreach table_name in array array[
     'organization_integrations',
+    'organization_phone_numbers',
     'agent_configs',
     'leads',
     'consent_audit',
@@ -611,7 +693,9 @@ begin
     'call_idempotency_keys',
     'transcript_turns',
     'availability_slots',
-    'appointments'
+    'appointments',
+    'conversation_sessions',
+    'webhook_idempotency_keys'
   ]
   loop
     policy_name := table_name || '_tenant';
@@ -659,6 +743,13 @@ revoke insert, update, delete on public.integration_audit_logs from anon, authen
 revoke insert, update, delete on public.tool_executions from anon, authenticated;
 revoke insert, update, delete on public.trust_events from anon, authenticated;
 revoke all on table public.organization_integrations from anon, authenticated;
+revoke all privileges on table public.organization_phone_numbers from anon, authenticated;
+grant select (id, organization_id, phone_number, twilio_integration_id, is_active, created_at, updated_at)
+  on table public.organization_phone_numbers to authenticated;
+drop policy if exists organization_phone_numbers_tenant on public.organization_phone_numbers;
+create policy organization_phone_numbers_tenant on public.organization_phone_numbers
+  for select to authenticated
+  using (public.is_org_member(organization_id));
 
 -- Client column privileges protect integration secrets from direct reads and writes.
 revoke select (account_sid, api_key_sid, encrypted_secret, webhook_signing_secret_enc)
@@ -712,12 +803,13 @@ begin
     raise exception 'lead not found';
   end if;
 
-  if v_lead.consent_status = 'do_not_call' or v_lead.status = 'Do Not Call' then
+  if v_lead.status = 'Do Not Call'
+     or v_lead.consent_status = 'do_not_call' then
     raise exception 'do-not-call lead cannot be booked';
   end if;
 
-  if v_lead.consent_status not in ('granted', 'callback_requested') then
-    raise exception 'booking requires granted or callback-requested consent';
+  if v_lead.consent_status IS DISTINCT FROM 'granted' then
+    raise exception 'booking requires granted consent';
   end if;
 
   if p_call_id is not null then

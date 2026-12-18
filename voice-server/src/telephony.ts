@@ -72,6 +72,60 @@ export async function getActiveTwilioIntegration(
   return data as ActiveTwilioIntegration | null;
 }
 
+export async function syncOrganizationPhoneNumbers(
+  supabase: SupabaseClient,
+  organizationId: string,
+  integrationId: string,
+  phoneNumbers: string[],
+): Promise<{ registered: number; skipped: number }> {
+  let registered = 0;
+  let skipped = 0;
+  for (const phoneNumber of phoneNumbers) {
+    if (!/^\+[1-9]\d{1,14}$/.test(phoneNumber)) {
+      skipped += 1;
+      continue;
+    }
+
+    const existing = await supabase
+      .from("organization_phone_numbers")
+      .select("organization_id, twilio_integration_id")
+      .eq("phone_number", phoneNumber)
+      .maybeSingle();
+    if (existing.error) throw existing.error;
+    if (existing.data && existing.data.organization_id !== organizationId) {
+      skipped += 1;
+      continue;
+    }
+    if (existing.data) {
+      const updated = await supabase
+        .from("organization_phone_numbers")
+        .update({
+          twilio_integration_id: integrationId,
+          is_active: true,
+        })
+        .eq("organization_id", organizationId)
+        .eq("phone_number", phoneNumber);
+      if (updated.error) throw updated.error;
+      registered += 1;
+      continue;
+    }
+
+    const inserted = await supabase
+      .from("organization_phone_numbers")
+      .insert({
+        organization_id: organizationId,
+        phone_number: phoneNumber,
+        twilio_integration_id: integrationId,
+        is_active: true,
+      })
+      .select("id")
+      .maybeSingle();
+    if (inserted.error) throw inserted.error;
+    if (inserted.data) registered += 1;
+  }
+  return { registered, skipped };
+}
+
 export function getTwilioWebhookSecret(
   integration: ActiveTwilioIntegration,
   config: AppConfig,

@@ -11,14 +11,18 @@ type IconName =
   | "leads"
   | "conversations"
   | "analytics"
-  | "settings";
+  | "settings"
+  | "playground"
+  | "testCenter";
 type NavigationKey =
   | "command"
   | "liveCalls"
   | "leads"
   | "conversations"
   | "analytics"
-  | "settings";
+  | "settings"
+  | "playground"
+  | "testCenter";
 
 function Icon({ name }: { name: IconName }) {
   const paths: Record<IconName, ReactNode> = {
@@ -60,6 +64,15 @@ function Icon({ name }: { name: IconName }) {
         <path d="M19.4 15a1.7 1.7 0 0 0 .3 1.9l.1.1-1.8 1.8-.1-.1a1.7 1.7 0 0 0-1.9-.3 1.7 1.7 0 0 0-1 1.6v.2h-2.6V20a1.7 1.7 0 0 0-1-1.6 1.7 1.7 0 0 0-1.9.3l-.1.1L7.6 17l.1-.1a1.7 1.7 0 0 0 .3-1.9A1.7 1.7 0 0 0 6.4 14H6v-2.6h.4A1.7 1.7 0 0 0 8 10.4a1.7 1.7 0 0 0-.3-1.9L7.6 8l1.8-1.8.1.1a1.7 1.7 0 0 0 1.9.3A1.7 1.7 0 0 0 12.4 5v-.2H15V5a1.7 1.7 0 0 0 1 1.6 1.7 1.7 0 0 0 1.9-.3l.1-.1L19.8 8l-.1.1a1.7 1.7 0 0 0-.3 1.9 1.7 1.7 0 0 0 1.6 1h.2V14H21a1.7 1.7 0 0 0-1.6 1Z" />
       </>
     ),
+    playground: (
+      <path d="M12 3a9 9 0 1 0 9 9 9 9 0 0 0-9-9Zm0 4v5l3.5 2" />
+    ),
+    testCenter: (
+      <>
+        <path d="M9 11l3 3L22 4" />
+        <path d="M21 12v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11" />
+      </>
+    ),
   };
 
   return (
@@ -82,6 +95,8 @@ const navItems: Array<{ key: NavigationKey; icon: IconName; href: string }> = [
   { key: "liveCalls", icon: "calls", href: "/dashboard/live-calls" },
   { key: "leads", icon: "leads", href: "/dashboard/leads" },
   { key: "conversations", icon: "conversations", href: "/dashboard/conversations" },
+  { key: "playground", icon: "playground", href: "/dashboard/playground" },
+  { key: "testCenter", icon: "testCenter", href: "/dashboard/test-center" },
   { key: "analytics", icon: "analytics", href: "/dashboard/analytics" },
   { key: "settings", icon: "settings", href: "/dashboard/settings" },
 ];

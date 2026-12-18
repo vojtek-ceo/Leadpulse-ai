@@ -6,7 +6,7 @@ export default async function SectionPage({
   params: Promise<{ section: string }>;
 }) {
   const { section } = await params;
-  const allowed = new Set(["live-calls", "leads", "conversations", "analytics", "settings"]);
+  const allowed = new Set(["live-calls", "leads", "conversations", "playground", "test-center", "analytics", "settings"]);
   if (!allowed.has(section)) return <DashboardPage section="/dashboard" />;
   return <DashboardPage section={`/dashboard/${section}`} />;
 }

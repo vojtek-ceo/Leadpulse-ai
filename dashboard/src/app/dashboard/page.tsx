@@ -6,6 +6,8 @@ import { createSupabaseBrowser } from "@/lib/supabase/browser";
 import { AppShell } from "@/components/app-shell";
 import { Button, EmptyState, LoadingState, Panel, StatusBadge } from "@/components/ui";
 import { translations, type Copy, type Locale } from "@/lib/i18n";
+import { AIPlayground } from "@/components/ai-playground";
+import { AITestCenter } from "@/components/ai-test-center";
 
 type Organization = { id: string; name: string; is_demo: boolean };
 type Lead = {
@@ -559,6 +561,8 @@ export default function DashboardPage({
     "/dashboard/live-calls": copy.liveCalls,
     "/dashboard/leads": copy.leads,
     "/dashboard/conversations": copy.conversations,
+    "/dashboard/playground": copy.playground,
+    "/dashboard/test-center": copy.testCenter,
     "/dashboard/analytics": copy.analytics,
     "/dashboard/settings": copy.settings,
   };
@@ -950,6 +954,42 @@ export default function DashboardPage({
     );
   }
 
+  function renderPlayground() {
+    return (
+      <>
+        <section className="section-intro">
+          <div>
+            <p className="section-eyebrow"><span className="section-eyebrow__line" />Demo</p>
+            <h2>{copy.playground}</h2>
+          </div>
+        </section>
+        <AIPlayground
+          organizationId={organizationId}
+          locale={locale}
+          copy={copy}
+        />
+      </>
+    );
+  }
+
+  function renderTestCenter() {
+    return (
+      <>
+        <section className="section-intro">
+          <div>
+            <p className="section-eyebrow"><span className="section-eyebrow__line" />Demo</p>
+            <h2>{copy.testCenter}</h2>
+          </div>
+        </section>
+        <AITestCenter
+          organizationId={organizationId}
+          locale={locale}
+          copy={copy}
+        />
+      </>
+    );
+  }
+
   return (
     <AppShell
       organizationName={organization?.name ?? ""}
@@ -999,6 +1039,8 @@ export default function DashboardPage({
             </>
           )}
           {section === "/dashboard/conversations" && renderConversations()}
+          {section === "/dashboard/playground" && renderPlayground()}
+          {section === "/dashboard/test-center" && renderTestCenter()}
           {section === "/dashboard/analytics" && renderAnalytics()}
           {section === "/dashboard/settings" && renderSettings()}
         </>

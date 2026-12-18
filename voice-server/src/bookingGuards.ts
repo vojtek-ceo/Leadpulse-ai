@@ -33,7 +33,7 @@ export function canBookSlot(input: BookingGuardInput): GuardDecision {
       input.leadConsentStatus === "do_not_call") {
     return { allowed: false, reason: "Do-not-call lead cannot be booked." };
   }
-  if (!["granted", "callback_requested"].includes(input.leadConsentStatus)) {
+  if (input.leadConsentStatus !== "granted") {
     return { allowed: false, reason: "Verified booking consent is required." };
   }
   return { allowed: true, reason: "Booking guard passed." };
