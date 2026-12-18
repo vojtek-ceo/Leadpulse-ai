@@ -615,11 +615,16 @@ begin
     raise exception 'do-not-call lead cannot be booked';
   end if;
 
+  if v_lead.consent_status not in ('granted', 'callback_requested') then
+    raise exception 'booking requires granted or callback-requested consent';
+  end if;
+
   if p_call_id is not null then
     if not exists (
       select 1
       from public.calls
       where id = p_call_id and organization_id = p_organization_id
+        and (lead_id is null or lead_id = p_lead_id)
     ) then
       raise exception 'call not found';
     end if;
