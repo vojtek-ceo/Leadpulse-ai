@@ -1,12 +1,20 @@
 "use client";
 
 import type { ReactNode } from "react";
-import { useRouter } from "next/navigation";
+import Link from "next/link";
 import { StatusBadge } from "./ui";
+import type { Copy, Locale } from "@/lib/i18n";
 
 type IconName =
   | "command"
   | "calls"
+  | "leads"
+  | "conversations"
+  | "analytics"
+  | "settings";
+type NavigationKey =
+  | "command"
+  | "liveCalls"
   | "leads"
   | "conversations"
   | "analytics"
@@ -53,139 +61,154 @@ function Icon({ name }: { name: IconName }) {
       </>
     ),
   };
+
   return (
-    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+    <svg
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="1.7"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+    >
       {paths[name]}
     </svg>
   );
 }
 
-const navItems: Array<{ label: string; icon: IconName; href: string }> = [
-  { label: "Command", icon: "command", href: "/dashboard" },
-  { label: "Live Calls", icon: "calls", href: "/dashboard/live-calls" },
-  { label: "Leads", icon: "leads", href: "/dashboard/leads" },
-  { label: "Conversations", icon: "conversations", href: "/dashboard/conversations" },
-  { label: "Analytics", icon: "analytics", href: "/dashboard/analytics" },
-  { label: "Settings", icon: "settings", href: "/dashboard/settings" },
+const navItems: Array<{ key: NavigationKey; icon: IconName; href: string }> = [
+  { key: "command", icon: "command", href: "/dashboard" },
+  { key: "liveCalls", icon: "calls", href: "/dashboard/live-calls" },
+  { key: "leads", icon: "leads", href: "/dashboard/leads" },
+  { key: "conversations", icon: "conversations", href: "/dashboard/conversations" },
+  { key: "analytics", icon: "analytics", href: "/dashboard/analytics" },
+  { key: "settings", icon: "settings", href: "/dashboard/settings" },
 ];
-
-const localizedLabels: Record<"en" | "cs", Record<string, string>> = {
-  en: {
-    Command: "Command",
-    "Live Calls": "Live Calls",
-    Leads: "Leads",
-    Conversations: "Conversations",
-    Analytics: "Analytics",
-    Settings: "Settings",
-  },
-  cs: {
-    Command: "Příkazové centrum",
-    "Live Calls": "Aktivní hovory",
-    Leads: "Potenciální klienti",
-    Conversations: "Konverzace",
-    Analytics: "Analytika",
-    Settings: "Nastavení",
-  },
-};
 
 export function AppShell({
   children,
   organizationName,
   organizationIsDemo,
+  organizationControl,
   pageTitle,
   onSignOut,
   activeSection,
   locale,
   onLocaleChange,
+  copy,
 }: {
   children: ReactNode;
   organizationName: string;
   organizationIsDemo: boolean;
+  organizationControl: ReactNode;
   pageTitle: string;
   onSignOut: () => void;
   activeSection: string;
-  locale: "en" | "cs";
-  onLocaleChange: (locale: "en" | "cs") => void;
+  locale: Locale;
+  onLocaleChange: (locale: Locale) => void;
+  copy: Copy;
 }) {
-  const router = useRouter();
   return (
     <div className="app-shell">
       <aside className="sidebar">
-        <div className="brand">
+        <Link className="brand" href="/dashboard" aria-label={copy.brandHome}>
           <span className="brand__mark" aria-hidden="true">
             <span />
           </span>
-          <div>
+          <span className="brand__wordmark">
             <strong>LEADPULSE</strong>
-            <span>AI OPERATIONS</span>
-          </div>
-        </div>
+            <span>{copy.brandEyebrow}</span>
+          </span>
+        </Link>
 
-        <nav className="sidebar__nav" aria-label="Primary navigation">
-          {navItems.map((item) => (
-            <button
-              type="button"
+        <div className="sidebar__section-label">{copy.primaryNavigation}</div>
+        <nav className="sidebar__nav" aria-label={copy.primaryNavigation}>
+          {navItems.map((item, index) => (
+            <Link
               className={`nav-item${item.href === activeSection ? " nav-item--active" : ""}`}
-              key={item.label}
+              href={item.href}
+              key={item.key}
               aria-current={item.href === activeSection ? "page" : undefined}
-              onClick={() => router.push(item.href)}
             >
-              <Icon name={item.icon} />
-              <span>{localizedLabels[locale][item.label]}</span>
-            </button>
+              <span className="nav-item__icon"><Icon name={item.icon} /></span>
+              <span>{copy[item.key]}</span>
+              {index === 0 && <span className="nav-item__key">01</span>}
+            </Link>
           ))}
         </nav>
 
         <div className="sidebar__footer">
-          <StatusBadge tone={organizationIsDemo ? "detected" : "confirmed"}>
-            {organizationIsDemo ? "Demo tenant" : "Production"}
-          </StatusBadge>
-          <button type="button" className="account-button" onClick={onSignOut}>
-            <span className="account-button__avatar">LP</span>
-            <span>
-              <strong>Leadpulse account</strong>
-              <small>Sign out</small>
+          <div className="sidebar__workspace">
+            <span className="sidebar__workspace-icon" aria-hidden="true">LP</span>
+            <span className="sidebar__workspace-copy">
+              <small>{copy.currentWorkspace}</small>
+              <strong title={organizationName || copy.noOrganization}>
+                {organizationName || copy.noOrganization}
+              </strong>
             </span>
-          </button>
+            <span className={`tenant-indicator${organizationIsDemo ? " tenant-indicator--demo" : ""}`} aria-hidden="true" />
+          </div>
+          <div className="sidebar__footer-meta">
+            <StatusBadge tone={organizationIsDemo ? "detected" : organizationName ? "confirmed" : "pending"}>
+              {organizationIsDemo ? copy.demoTenant : organizationName ? copy.production : copy.selectionRequired}
+            </StatusBadge>
+            <button type="button" className="signout-button" onClick={onSignOut}>
+              <span className="signout-button__icon" aria-hidden="true">↗</span>
+              {copy.signOut}
+            </button>
+          </div>
         </div>
       </aside>
 
       <div className="workspace">
         <header className="topbar">
-          <div>
-            <p className="topbar__context">Operations workspace</p>
+          <div className="topbar__heading">
+            <div className="topbar__breadcrumb">
+              <span className="topbar__breadcrumb-mark" aria-hidden="true" />
+              {copy.operations}
+              <span className="topbar__breadcrumb-separator">/</span>
+              <span>{pageTitle}</span>
+            </div>
             <h1>{pageTitle}</h1>
           </div>
-          <div className="topbar__status">
-            <label className="language-switcher" aria-label="Language">
-              <span>EN</span>
-              <input
-                type="checkbox"
-                checked={locale === "cs"}
-                onChange={(event) => onLocaleChange(event.target.checked ? "cs" : "en")}
-              />
-              <span>CS</span>
-            </label>
-            <span className="topbar__tenant">{organizationName || "No organization selected"}</span>
-            {organizationIsDemo && <StatusBadge tone="detected">DEMO</StatusBadge>}
+          <div className="topbar__controls">
+            <div className="topbar__organization">{organizationControl}</div>
+            <div className="language-switcher" role="group" aria-label={copy.languageToggle}>
+              <button
+                type="button"
+                className={locale === "en" ? "language-switcher__option is-active" : "language-switcher__option"}
+                aria-pressed={locale === "en"}
+                onClick={() => onLocaleChange("en")}
+              >
+                EN
+              </button>
+              <button
+                type="button"
+                className={locale === "cs" ? "language-switcher__option is-active" : "language-switcher__option"}
+                aria-pressed={locale === "cs"}
+                onClick={() => onLocaleChange("cs")}
+              >
+                CS
+              </button>
+            </div>
           </div>
         </header>
 
         <main className="workspace__main">{children}</main>
       </div>
 
-      <nav className="mobile-nav" aria-label="Mobile navigation">
-        {navItems.slice(0, 5).map((item) => (
-          <button
-            type="button"
-            className={item.href === activeSection ? "mobile-nav__active" : ""}
-            key={item.label}
+      <nav className="mobile-nav" aria-label={copy.mobileNavigation}>
+        {navItems.map((item) => (
+          <Link
+            className={item.href === activeSection ? "mobile-nav__item mobile-nav__active" : "mobile-nav__item"}
+            href={item.href}
+            key={item.key}
             aria-current={item.href === activeSection ? "page" : undefined}
-            onClick={() => router.push(item.href)}
           >
             <Icon name={item.icon} />
-            <span>{localizedLabels[locale][item.label]}</span>
-          </button>
+            <span>{copy[item.key]}</span>
+          </Link>
         ))}
       </nav>
     </div>

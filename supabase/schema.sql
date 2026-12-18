@@ -589,10 +589,18 @@ create policy organization_members_insert on public.organization_members
   for insert to authenticated
   with check (public.is_org_admin(organization_id));
 
+-- Authenticated users may read only rows allowed by the tenant RLS policies.
+-- Organization creation and membership writes remain restricted to the RPC.
+revoke all privileges on table public.organizations, public.organization_members
+  from anon, authenticated;
+grant select on table public.organizations, public.organization_members
+  to authenticated;
+
 -- Generic tenant-scoped policies for operational tables.
 do $$
 declare
   table_name text;
+  policy_name text;
 begin
   foreach table_name in array array[
     'organization_integrations',
@@ -606,24 +614,27 @@ begin
     'appointments'
   ]
   loop
+    policy_name := table_name || '_tenant';
     execute format(
-      'drop policy if exists %I_member_all on public.%I',
-      table_name || '_tenant',
+      'drop policy if exists %I on public.%I',
+      policy_name,
       table_name
     );
     execute format(
       'create policy %I on public.%I for select to authenticated using (public.is_org_member(organization_id))',
-      table_name || '_tenant',
+      policy_name,
       table_name
     );
   end loop;
 end;
 $$;
 
-revoke insert, update, delete on public.agent_configs from anon, authenticated;
-revoke insert, update, delete on public.leads from anon, authenticated;
+revoke all privileges on table public.agent_configs, public.leads, public.calls
+  from anon, authenticated;
+grant select on table public.agent_configs, public.leads, public.calls
+  to authenticated;
+
 revoke insert, update, delete on public.consent_audit from anon, authenticated;
-revoke insert, update, delete on public.calls from anon, authenticated;
 revoke insert, update, delete on public.call_idempotency_keys from anon, authenticated;
 revoke insert, update, delete on public.transcript_turns from anon, authenticated;
 revoke insert, update, delete on public.availability_slots from anon, authenticated;

@@ -1,5 +1,5 @@
 import type { Request } from "express";
-import type { SupabaseClient } from "@supabase/supabase-js";
+import { createClient, type SupabaseClient } from "@supabase/supabase-js";
 import type { AppConfig } from "./config.js";
 import { organizationIdSchema } from "./validators.js";
 
@@ -36,6 +36,20 @@ export async function resolveOrganization(
   if (authError || !authData.user) {
     throw new HttpError(401, "Invalid or expired session");
   }
+  const userSupabase = createClient(
+    config.SUPABASE_URL,
+    config.SUPABASE_ANON_KEY,
+    {
+      auth: {
+        persistSession: false,
+        autoRefreshToken: false,
+        detectSessionInUrl: false,
+      },
+      global: {
+        headers: { Authorization: `Bearer ${accessToken}` },
+      },
+    },
+  );
 
   let organizationId =
     req.header("x-organization-id") ||
@@ -43,7 +57,7 @@ export async function resolveOrganization(
 
   if (!organizationId) {
     if (config.APP_ENV === "demo" && config.ALLOW_DEMO_ORG_FALLBACK === "true") {
-      const { data: fallbackMember, error: fallbackError } = await supabase
+      const { data: fallbackMember, error: fallbackError } = await userSupabase
         .from("organization_members")
         .select("organization_id, role")
         .eq("user_id", authData.user.id)
@@ -61,7 +75,7 @@ export async function resolveOrganization(
   const parsedId = organizationIdSchema.safeParse(organizationId);
   if (!parsedId.success) throw new HttpError(400, "Invalid organization identifier");
 
-  const { data: member, error: memberError } = await supabase
+  const { data: member, error: memberError } = await userSupabase
     .from("organization_members")
     .select("role")
     .eq("organization_id", parsedId.data)
@@ -70,7 +84,7 @@ export async function resolveOrganization(
   if (memberError) throw new HttpError(500, "Could not verify organization membership");
   if (!member) throw new HttpError(403, "Not a member of this organization");
 
-  const { data: organization, error: organizationError } = await supabase
+  const { data: organization, error: organizationError } = await userSupabase
     .from("organizations")
     .select("is_demo")
     .eq("id", parsedId.data)

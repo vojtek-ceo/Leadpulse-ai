@@ -51,7 +51,7 @@ export function Panel({
     <section className={`panel${className ? ` ${className}` : ""}`}>
       {(title || eyebrow || action) && (
         <header className="panel__header">
-          <div>
+          <div className="panel__heading">
             {eyebrow && <p className="panel__eyebrow">{eyebrow}</p>}
             {title && <h2 className="panel__title">{title}</h2>}
           </div>
@@ -74,7 +74,7 @@ export function EmptyState({
 }) {
   return (
     <div className="empty-state">
-      <span className="signal-mark signal-mark--idle" aria-hidden="true">
+      <span className="empty-state__symbol" aria-hidden="true">
         <span />
       </span>
       <div>
@@ -86,7 +86,7 @@ export function EmptyState({
   );
 }
 
-export function LoadingState({ label = "Loading" }: { label?: string }) {
+export function LoadingState({ label }: { label: string }) {
   return (
     <div className="loading-state" role="status" aria-live="polite">
       <span className="loading-pulse" aria-hidden="true" />

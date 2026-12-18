@@ -1,6 +1,42 @@
 -- LeadPulse enterprise wiring hardening
 -- Safe to execute repeatedly in Supabase SQL Editor.
 
+create or replace function public.is_org_admin(p_organization_id uuid)
+returns boolean
+language sql
+stable
+security definer
+set search_path = public, pg_temp
+as $$
+  select exists (
+    select 1
+    from public.organization_members
+    where organization_id = p_organization_id
+      and user_id = auth.uid()
+      and role in ('owner', 'admin')
+  );
+$$;
+
+create or replace function public.is_org_member(p_organization_id uuid)
+returns boolean
+language sql
+stable
+security definer
+set search_path = public, pg_temp
+as $$
+  select exists (
+    select 1
+    from public.organization_members
+    where organization_id = p_organization_id
+      and user_id = auth.uid()
+  );
+$$;
+
+revoke execute on function public.is_org_admin(uuid) from public, anon;
+grant execute on function public.is_org_admin(uuid) to authenticated, service_role;
+revoke execute on function public.is_org_member(uuid) from public, anon;
+grant execute on function public.is_org_member(uuid) to authenticated, service_role;
+
 create or replace function public.create_organization_for_current_user(
   p_name text,
   p_slug text,
@@ -176,6 +212,9 @@ grant execute on function public.update_agent_config(uuid, text, text, text, tex
 -- Every policy is dropped before it is recreated, including organization_integrations.
 alter table public.organizations enable row level security;
 alter table public.organization_members enable row level security;
+alter table public.integration_audit_logs enable row level security;
+alter table public.tool_executions enable row level security;
+alter table public.trust_events enable row level security;
 
 drop policy if exists organizations_member_select on public.organizations;
 create policy organizations_member_select on public.organizations
@@ -224,6 +263,10 @@ begin
   loop
     policy_name := table_name || '_tenant';
     execute format(
+      'alter table public.%I enable row level security',
+      table_name
+    );
+    execute format(
       'drop policy if exists %I on public.%I',
       policy_name,
       table_name
@@ -234,8 +277,14 @@ begin
       table_name
     );
   end loop;
-end;
-$$;
+end $$;
+
+-- Dashboard reads use these tables; RLS policies below restrict each row to members.
+-- All client-side writes use authenticated SECURITY DEFINER RPCs or the voice server.
+revoke all privileges on table public.agent_configs, public.leads, public.calls
+  from anon, authenticated;
+grant select on table public.agent_configs, public.leads, public.calls
+  to authenticated;
 
 drop policy if exists integration_audit_logs_member_select on public.integration_audit_logs;
 create policy integration_audit_logs_member_select on public.integration_audit_logs
