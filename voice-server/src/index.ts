@@ -20,6 +20,7 @@ import {
   xmlEscape,
 } from "./telephony.js";
 import { e164Schema } from "./validators.js";
+import { handleConversationRelay } from "./conversationRelay.js";
 
 const config = loadConfig();
 const supabase = createSupabaseClients(config);
@@ -850,9 +851,14 @@ async function startup() {
     });
   });
   const wsServer = new WebSocketServer({ server, path: "/conversation-relay" });
-  wsServer.on("connection", (_socket) => {
-    log("warn", "conversation_relay_connection_unavailable", {
-      reason: "ConversationRelay handler starts in Stage 4",
+  wsServer.on("connection", (socket) => {
+    socket.on("message", (rawMessage) => {
+      void handleConversationRelay(socket, rawMessage, config, supabase.service);
+    });
+    socket.on("error", (error) => {
+      log("warn", "conversation_relay_socket_error", {
+        reason: error instanceof Error ? error.message : "Unknown WebSocket error",
+      });
     });
   });
 }

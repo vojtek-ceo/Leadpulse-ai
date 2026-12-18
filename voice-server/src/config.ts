@@ -21,6 +21,7 @@ const envSchema = z.object({
   TWILIO_API_KEY_SECRET: z.string().optional(),
   TWILIO_AUTH_TOKEN: z.string().optional(),
   TWILIO_WEBHOOK_AUTH_TOKEN: z.string().optional(),
+  TWILIO_FROM_PHONE_NUMBER: z.string().optional(),
   VOICE_STARTUP_VERIFY_INTEGRATIONS: z.enum(["true", "false"]).default("false"),
   DEFAULT_LOCALE: z.enum(["en-US", "cs-CZ"]).default("en-US"),
   SUPPORTED_LOCALES: z.string().default("en-US,cs-CZ"),
