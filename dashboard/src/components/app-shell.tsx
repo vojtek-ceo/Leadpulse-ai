@@ -1,6 +1,7 @@
 "use client";
 
 import type { ReactNode } from "react";
+import { useRouter } from "next/navigation";
 import { StatusBadge } from "./ui";
 
 type IconName =
@@ -59,14 +60,33 @@ function Icon({ name }: { name: IconName }) {
   );
 }
 
-const navItems: Array<{ label: string; icon: IconName; active?: boolean }> = [
-  { label: "Command", icon: "command", active: true },
-  { label: "Live Calls", icon: "calls" },
-  { label: "Leads", icon: "leads" },
-  { label: "Conversations", icon: "conversations" },
-  { label: "Analytics", icon: "analytics" },
-  { label: "Settings", icon: "settings" },
+const navItems: Array<{ label: string; icon: IconName; href: string }> = [
+  { label: "Command", icon: "command", href: "/dashboard" },
+  { label: "Live Calls", icon: "calls", href: "/dashboard/live-calls" },
+  { label: "Leads", icon: "leads", href: "/dashboard/leads" },
+  { label: "Conversations", icon: "conversations", href: "/dashboard/conversations" },
+  { label: "Analytics", icon: "analytics", href: "/dashboard/analytics" },
+  { label: "Settings", icon: "settings", href: "/dashboard/settings" },
 ];
+
+const localizedLabels: Record<"en" | "cs", Record<string, string>> = {
+  en: {
+    Command: "Command",
+    "Live Calls": "Live Calls",
+    Leads: "Leads",
+    Conversations: "Conversations",
+    Analytics: "Analytics",
+    Settings: "Settings",
+  },
+  cs: {
+    Command: "Příkazové centrum",
+    "Live Calls": "Aktivní hovory",
+    Leads: "Potenciální klienti",
+    Conversations: "Konverzace",
+    Analytics: "Analytika",
+    Settings: "Nastavení",
+  },
+};
 
 export function AppShell({
   children,
@@ -74,13 +94,20 @@ export function AppShell({
   organizationIsDemo,
   pageTitle,
   onSignOut,
+  activeSection,
+  locale,
+  onLocaleChange,
 }: {
   children: ReactNode;
   organizationName: string;
   organizationIsDemo: boolean;
   pageTitle: string;
   onSignOut: () => void;
+  activeSection: string;
+  locale: "en" | "cs";
+  onLocaleChange: (locale: "en" | "cs") => void;
 }) {
+  const router = useRouter();
   return (
     <div className="app-shell">
       <aside className="sidebar">
@@ -98,12 +125,13 @@ export function AppShell({
           {navItems.map((item) => (
             <button
               type="button"
-              className={`nav-item${item.active ? " nav-item--active" : ""}`}
+              className={`nav-item${item.href === activeSection ? " nav-item--active" : ""}`}
               key={item.label}
-              aria-current={item.active ? "page" : undefined}
+              aria-current={item.href === activeSection ? "page" : undefined}
+              onClick={() => router.push(item.href)}
             >
               <Icon name={item.icon} />
-              <span>{item.label}</span>
+              <span>{localizedLabels[locale][item.label]}</span>
             </button>
           ))}
         </nav>
@@ -129,6 +157,15 @@ export function AppShell({
             <h1>{pageTitle}</h1>
           </div>
           <div className="topbar__status">
+            <label className="language-switcher" aria-label="Language">
+              <span>EN</span>
+              <input
+                type="checkbox"
+                checked={locale === "cs"}
+                onChange={(event) => onLocaleChange(event.target.checked ? "cs" : "en")}
+              />
+              <span>CS</span>
+            </label>
             <span className="topbar__tenant">{organizationName || "No organization selected"}</span>
             {organizationIsDemo && <StatusBadge tone="detected">DEMO</StatusBadge>}
           </div>
@@ -141,12 +178,13 @@ export function AppShell({
         {navItems.slice(0, 5).map((item) => (
           <button
             type="button"
-            className={item.active ? "mobile-nav__active" : ""}
+            className={item.href === activeSection ? "mobile-nav__active" : ""}
             key={item.label}
-            aria-current={item.active ? "page" : undefined}
+            aria-current={item.href === activeSection ? "page" : undefined}
+            onClick={() => router.push(item.href)}
           >
             <Icon name={item.icon} />
-            <span>{item.label}</span>
+            <span>{localizedLabels[locale][item.label]}</span>
           </button>
         ))}
       </nav>

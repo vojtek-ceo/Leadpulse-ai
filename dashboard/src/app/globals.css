@@ -216,6 +216,45 @@ button { cursor: pointer; }
   gap: 10px;
 }
 
+.language-switcher {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin: 0;
+  color: var(--muted);
+  font-size: 9px;
+  font-weight: 900;
+  letter-spacing: 0.08em;
+}
+
+.language-switcher input {
+  position: relative;
+  width: 34px;
+  min-height: 18px;
+  height: 18px;
+  appearance: none;
+  border: 1px solid #bfc1b4;
+  border-radius: 999px;
+  padding: 2px;
+  background: #dedfd4;
+  cursor: pointer;
+}
+
+.language-switcher input::before {
+  content: "";
+  display: block;
+  width: 12px;
+  height: 12px;
+  border-radius: 50%;
+  background: var(--olive);
+  transition: transform 120ms ease;
+}
+
+.language-switcher input:checked::before {
+  transform: translateX(16px);
+  background: var(--lime);
+}
+
 .topbar__tenant {
   max-width: 220px;
   overflow: hidden;
