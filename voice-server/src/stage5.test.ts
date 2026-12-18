@@ -18,6 +18,7 @@ describe("Stage 5 Trust and conversation scenarios", () => {
     ["frustration lowers persuasion priority", "This is ridiculous", (state) => state.customer_sentiment === "angry"],
     ["human request locks sales", "I need to speak to a person", (state) => state.handoff_requested],
     ["do-not-call locks all tools", "Please stop calling me", (state) => state.do_not_call_requested],
+    ["explicit callback request is recorded", "Please call me back tomorrow", (state) => state.callback_requested],
   ];
 
   for (const [name, utterance, assertion] of cases) {
@@ -32,11 +33,13 @@ describe("Stage 5 Trust and conversation scenarios", () => {
   it("allows booking on granted consent", () => {
     assert.equal(evaluateToolTrust(createConversationState(), "book_appointment", "granted").allowed, true);
   });
-  it("blocks callback on marketing consent", () => {
-    assert.equal(evaluateToolTrust(createConversationState(), "schedule_callback", "granted").allowed, false);
+  it("blocks callback without explicit callback request", () => {
+    assert.equal(evaluateToolTrust(createConversationState(), "schedule_callback", "callback_requested").allowed, false);
   });
-  it("allows callback on callback consent", () => {
-    assert.equal(evaluateToolTrust(createConversationState(), "schedule_callback", "callback_requested").allowed, true);
+  it("allows callback request independently of marketing consent", () => {
+    const state = updateFromUtterance(createConversationState(), "Please call me back tomorrow");
+    assert.equal(evaluateToolTrust(state, "schedule_callback", "unknown").allowed, true);
+    assert.equal(evaluateToolTrust(state, "schedule_callback", "granted").allowed, true);
   });
   it("blocks tool after human handoff except handoff", () => {
     const state = updateFromUtterance(createConversationState(), "transfer me to a person");

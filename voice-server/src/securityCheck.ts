@@ -28,7 +28,9 @@ export async function runStaticSecurityChecks(
     {
       name: "RPC service role grants",
       passed: sql.includes("grant execute on function public.book_slot_atomic") &&
-        sql.includes("grant execute on function public.cancel_appointment_atomic"),
+        sql.includes("grant execute on function public.cancel_appointment_atomic") &&
+        sql.includes("grant execute on function public.reserve_callback_dispatch_atomic") &&
+        sql.includes("grant execute on function public.schedule_callback_atomic"),
       detail: "Privileged RPCs should be callable only by the service role.",
     },
     {
@@ -54,6 +56,29 @@ export async function runStaticSecurityChecks(
       name: "Outbound calls disabled by default",
       passed: /^ENABLE_OUTBOUND_CALLS=false$/m.test(envExample),
       detail: "The example environment must keep outbound calls disabled.",
+    },
+    {
+      name: "Composite nullable foreign keys preserve tenant IDs",
+      passed: [
+        "on delete set null (lead_id)",
+        "on delete set null (call_id)",
+        "on delete set null (booked_call_id)",
+      ].every((fragment) => sql.includes(fragment)),
+      detail: "Selective SET NULL actions may null only nullable reference IDs.",
+    },
+    {
+      name: "Organization membership is created atomically",
+      passed: sql.includes("create_organization_for_current_user") &&
+        !sql.includes("with check (is_demo = false)"),
+      detail: "Clients must not self-attach to arbitrary organizations.",
+    },
+    {
+      name: "Callback dispatch requires audited consent and idempotency",
+      passed: sql.includes("matching callback consent audit is required") &&
+        sql.includes("call_idempotency_keys") &&
+        sql.includes("reserve_callback_dispatch_atomic") &&
+        sql.includes("schedule_callback_atomic"),
+      detail: "Callback jobs need a matching consent audit and reservation RPC.",
     },
   ];
 

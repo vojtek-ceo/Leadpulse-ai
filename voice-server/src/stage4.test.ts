@@ -26,9 +26,9 @@ describe("Stage 4 conversation trust", () => {
   });
 
   it("keeps callback consent separate from marketing consent", () => {
-    const state = createConversationState();
-    assert.equal(evaluateToolTrust(state, "schedule_callback", "granted").allowed, false);
-    assert.equal(evaluateToolTrust(state, "schedule_callback", "callback_requested").allowed, true);
+    const state = updateFromUtterance(createConversationState(), "Please call me back tomorrow");
+    assert.equal(evaluateToolTrust(state, "schedule_callback", "granted").allowed, true);
+    assert.equal(evaluateToolTrust(state, "schedule_callback", "unknown").allowed, true);
   });
 
   it("preserves the original goal while answering a side question", () => {

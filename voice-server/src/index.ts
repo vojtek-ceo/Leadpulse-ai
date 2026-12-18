@@ -21,6 +21,7 @@ import {
 } from "./telephony.js";
 import { e164Schema } from "./validators.js";
 import { handleConversationRelay } from "./conversationRelay.js";
+import { dispatchDueCallbacks, isValidDispatchBearer } from "./callbackDispatch.js";
 
 const config = loadConfig();
 const supabase = createSupabaseClients(config);
@@ -36,6 +37,27 @@ app.get("/health", (_req, res) => {
     appEnv: config.APP_ENV,
     outboundCallsEnabled: config.ENABLE_OUTBOUND_CALLS === "true",
   });
+});
+
+app.post("/internal/callbacks/dispatch", async (req, res) => {
+  if (!config.CALLBACK_DISPATCH_SECRET) {
+    throw new HttpError(503, "Callback dispatcher is not configured");
+  }
+  if (!isValidDispatchBearer(
+    req.header("authorization") ?? undefined,
+    config.CALLBACK_DISPATCH_SECRET,
+  )) {
+    throw new HttpError(401, "Callback dispatch authorization failed");
+  }
+  if (config.ENABLE_OUTBOUND_CALLS !== "true") {
+    throw new HttpError(403, "Outbound calls are disabled");
+  }
+
+  const batchSize = typeof req.body?.batchSize === "number" ? req.body.batchSize : 20;
+  if (!Number.isInteger(batchSize) || batchSize < 1 || batchSize > 50) {
+    throw new HttpError(400, "batchSize must be an integer from 1 to 50");
+  }
+  res.json(await dispatchDueCallbacks(supabase.service, config, batchSize));
 });
 
 function requireIntegrationAdmin(role: "owner" | "admin" | "member") {
@@ -56,6 +78,14 @@ const twilioConnectSchema = z.object({
   apiKeySecret: z.string().min(16),
   webhookSigningSecret: z.string().min(16).optional(),
   mode: z.enum(["production", "demo"]).default("production"),
+}).superRefine((value, context) => {
+  if (value.mode === "production" && !value.webhookSigningSecret) {
+    context.addIssue({
+      code: "custom",
+      path: ["webhookSigningSecret"],
+      message: "Production Twilio credentials require the webhook auth token",
+    });
+  }
 });
 
 app.post("/api/integrations/twilio/connect", async (req, res) => {
@@ -704,11 +734,13 @@ app.post("/twiml", async (req, res) => {
   const welcomeGreeting = typeof req.body.welcomeGreeting === "string"
     ? req.body.welcomeGreeting
     : "Hello. How can I help you today?";
-  const relayUrl = `${config.PUBLIC_VOICE_URL!.replace(/^http/, "ws").replace(/\/$/, "")}/conversation-relay`;
+  const relayParameters = new URLSearchParams({ organizationId, callId });
+  const relayUrl = `${config.PUBLIC_VOICE_URL!.replace(/^http/, "ws").replace(/\/$/, "")}/conversation-relay?${relayParameters.toString()}`;
+  const relayActionUrl = `${config.PUBLIC_VOICE_URL!.replace(/\/$/, "")}/webhooks/twilio/relay-action`;
   const xml = [
     '<?xml version="1.0" encoding="UTF-8"?>',
     "<Response>",
-    "<Connect>",
+    `<Connect action="${xmlEscape(relayActionUrl)}" method="POST">`,
     `<ConversationRelay url="${xmlEscape(relayUrl)}" language="${xmlEscape(validatedLanguage)}" voice="${xmlEscape(validatedVoice)}" welcomeGreeting="${xmlEscape(welcomeGreeting)}">`,
     `<Parameter name="organizationId" value="${xmlEscape(organizationId)}"/>`,
     `<Parameter name="callId" value="${xmlEscape(callId)}"/>`,
@@ -720,13 +752,109 @@ app.post("/twiml", async (req, res) => {
   res.type("text/xml").send(xml);
 });
 
+app.post("/webhooks/twilio/relay-action", async (req, res) => {
+  const callSid = typeof req.body.CallSid === "string" ? req.body.CallSid : "";
+  if (!callSid || !config.PUBLIC_VOICE_URL) {
+    throw new HttpError(400, "Invalid ConversationRelay action");
+  }
+
+  const { data: call, error: callError } = await supabase.service
+    .from("calls")
+    .select("id, organization_id, lead_id, language, is_demo")
+    .eq("call_sid", callSid)
+    .maybeSingle();
+  if (callError) throw new HttpError(500, "Could not resolve handoff call");
+  if (!call) throw new HttpError(404, "Call not found");
+
+  const integration = await getActiveTwilioIntegration(
+    supabase.service,
+    call.organization_id,
+    call.is_demo ? "demo" : "production",
+  );
+  if (!integration) throw new HttpError(422, "Twilio integration unavailable");
+  const signingSecret = getTwilioWebhookSecret(integration, config);
+  const signatureUrl = `${config.PUBLIC_VOICE_URL.replace(/\/$/, "")}${req.originalUrl}`;
+  if (!validateTwilioSignature(
+    signingSecret,
+    req.header("x-twilio-signature"),
+    signatureUrl,
+    req.body,
+  )) {
+    throw new HttpError(403, "Invalid Twilio signature");
+  }
+
+  let handoffData: Record<string, unknown> = {};
+  if (typeof req.body.HandoffData === "string") {
+    try {
+      const parsedHandoff = JSON.parse(req.body.HandoffData);
+      if (parsedHandoff && typeof parsedHandoff === "object") {
+        handoffData = parsedHandoff as Record<string, unknown>;
+      }
+    } catch {
+      throw new HttpError(400, "Invalid handoff data");
+    }
+  }
+
+  const isHandoff = handoffData.reasonCode === "live-agent-handoff";
+  let destination: string | null = null;
+  if (isHandoff) {
+    const { data: agent, error: agentError } = await supabase.service
+      .from("agent_configs")
+      .select("handoff_phone")
+      .eq("organization_id", call.organization_id)
+      .eq("language", call.language)
+      .eq("is_active", true)
+      .maybeSingle();
+    if (agentError) throw new HttpError(500, "Could not load handoff configuration");
+    const parsedPhone = e164Schema.safeParse(agent?.handoff_phone);
+    if (parsedPhone.success) destination = parsedPhone.data;
+  }
+
+  const transferAvailable = isHandoff && destination !== null;
+  const xml = transferAvailable
+    ? `<?xml version="1.0" encoding="UTF-8"?><Response><Dial timeout="25" answerOnBridge="true">${xmlEscape(destination)}</Dial></Response>`
+    : isHandoff && call.language === "cs-CZ"
+      ? '<?xml version="1.0" encoding="UTF-8"?><Response><Say language="cs-CZ">Lidská pomoc nyní není dostupná. Na shledanou.</Say><Hangup/></Response>'
+      : isHandoff
+        ? '<?xml version="1.0" encoding="UTF-8"?><Response><Say language="en-US">A person is not available right now. Goodbye.</Say><Hangup/></Response>'
+        : '<?xml version="1.0" encoding="UTF-8"?><Response><Hangup/></Response>';
+
+  const auditResult = transferAvailable
+    ? { transferStarted: true }
+    : { transferStarted: false, reason: isHandoff ? "No valid handoff destination configured" : "Conversation ended" };
+  const [eventResult, toolResult] = await Promise.all([
+    supabase.service.from("trust_events").insert({
+      organization_id: call.organization_id,
+      call_id: call.id,
+      lead_id: call.lead_id,
+      event_type: isHandoff ? "human_handoff_transfer" : "conversation_relay_ended",
+      decision: transferAvailable ? "accepted" : "unavailable",
+      reason: transferAvailable ? "Twilio Connect action routed to configured human." : auditResult.reason ?? null,
+      metadata_json: { destinationConfigured: destination !== null },
+    }),
+    supabase.service.from("tool_executions").insert({
+      organization_id: call.organization_id,
+      call_id: call.id,
+      tool_name: "handoff_to_human.dispatch",
+      arguments_json: { handoffRequested: isHandoff },
+      result_json: auditResult,
+      duration_ms: 0,
+    }),
+  ]);
+  if (eventResult.error || toolResult.error) {
+    throw new HttpError(500, "Could not persist handoff audit");
+  }
+
+  res.type("text/xml").send(xml);
+});
+
 app.post("/webhooks/twilio/status", async (req, res) => {
   const callSid = typeof req.body.CallSid === "string" ? req.body.CallSid : "";
   if (!callSid) throw new HttpError(400, "CallSid is required");
 
   const { data: call, error } = await supabase.service
     .from("calls")
-    .select("id, organization_id, status, is_demo")
+    .select("id, organization_id, lead_id, status, is_demo")
     .eq("call_sid", callSid)
     .maybeSingle();
   if (error) throw new HttpError(500, "Could not resolve call");
@@ -756,6 +884,9 @@ app.post("/webhooks/twilio/status", async (req, res) => {
   }
   const nextStatus = nextSafeCallStatus(call.status, mappedStatus);
   if (!nextStatus) {
+    if (call.status === mappedStatus && call.lead_id) {
+      await finalizeCallbackStatus(call.organization_id, call.id, call.lead_id, mappedStatus);
+    }
     res.sendStatus(204);
     return;
   }
@@ -766,13 +897,66 @@ app.post("/webhooks/twilio/status", async (req, res) => {
   const update: Record<string, unknown> = { status: nextStatus };
   if (Number.isFinite(durationSec)) update.duration_sec = durationSec;
 
-  await supabase.service
+  const { error: updateError } = await supabase.service
     .from("calls")
     .update(update)
     .eq("id", call.id)
     .eq("organization_id", call.organization_id);
+  if (updateError) throw new HttpError(500, "Could not update call status");
+  if (call.lead_id) {
+    await finalizeCallbackStatus(call.organization_id, call.id, call.lead_id, nextStatus);
+  }
   res.sendStatus(204);
 });
+
+async function finalizeCallbackStatus(
+  organizationId: string,
+  callId: string,
+  leadId: string,
+  status: string,
+) {
+  const callbackStatus = status === "completed"
+    ? "completed"
+    : ["failed", "busy", "no-answer", "canceled"].includes(status)
+      ? "failed"
+      : null;
+  if (!callbackStatus) return;
+
+  const { data: lead, error } = await supabase.service
+    .from("leads")
+    .update({ callback_status: callbackStatus })
+    .eq("id", leadId)
+    .eq("organization_id", organizationId)
+    .eq("consent_status", "callback_requested")
+    .eq("callback_status", "dispatched")
+    .select("id")
+    .maybeSingle();
+  if (error) throw new HttpError(500, "Could not finalize callback status");
+  if (!lead) return;
+
+  const [eventResult, toolResult] = await Promise.all([
+    supabase.service.from("trust_events").insert({
+      organization_id: organizationId,
+      call_id: callId,
+      lead_id: leadId,
+      event_type: "callback_call_terminal",
+      decision: callbackStatus,
+      reason: "Twilio reported terminal callback call status.",
+      metadata_json: { callbackStatus },
+    }),
+    supabase.service.from("tool_executions").insert({
+      organization_id: organizationId,
+      call_id: callId,
+      tool_name: "schedule_callback.status",
+      arguments_json: {},
+      result_json: { callbackStatus },
+      duration_ms: 0,
+    }),
+  ]);
+  if (eventResult.error || toolResult.error) {
+    throw new HttpError(500, "Could not persist callback status audit");
+  }
+}
 
 app.get("/api/organizations/:organizationId/agent-config", async (req, res) => {
   const resolved = await resolveOrganization(req, config, supabase.authenticated);
@@ -850,7 +1034,56 @@ async function startup() {
       outboundCallsEnabled: config.ENABLE_OUTBOUND_CALLS === "true",
     });
   });
-  const wsServer = new WebSocketServer({ server, path: "/conversation-relay" });
+  const wsServer = new WebSocketServer({
+    server,
+    path: "/conversation-relay",
+    verifyClient: (info, done) => {
+      void (async () => {
+        try {
+          if (!config.PUBLIC_VOICE_URL) return false;
+          const requestUrl = new URL(
+            info.req.url ?? "",
+            config.PUBLIC_VOICE_URL,
+          );
+          const organizationId = requestUrl.searchParams.get("organizationId");
+          const callId = requestUrl.searchParams.get("callId");
+          if (!organizationId || !callId) return false;
+
+          const { data: call, error } = await supabase.service
+            .from("calls")
+            .select("id, organization_id, is_demo")
+            .eq("id", callId)
+            .eq("organization_id", organizationId)
+            .maybeSingle();
+          if (error || !call ||
+              (call.is_demo && config.APP_ENV === "production")) return false;
+
+          const integration = await getActiveTwilioIntegration(
+            supabase.service,
+            organizationId,
+            call.is_demo ? "demo" : "production",
+          );
+          if (!integration) return false;
+          const authToken = getTwilioWebhookSecret(integration, config);
+          const signedUrl =
+            `${config.PUBLIC_VOICE_URL.replace(/^http/, "ws").replace(/\/$/, "")}${info.req.url ?? ""}`;
+          const signatureHeader = info.req.headers["x-twilio-signature"];
+          const signature = Array.isArray(signatureHeader)
+            ? signatureHeader[0]
+            : signatureHeader;
+          return validateTwilioSignature(authToken, signature, signedUrl, {});
+        } catch (error) {
+          log("warn", "conversation_relay_handshake_rejected", {
+            reason: error instanceof Error ? error.message : "Verification failed",
+          });
+          return false;
+        }
+      })().then((valid) => {
+        if (valid) done(true);
+        else done(false, 403, "Invalid Twilio signature or call context");
+      }).catch(() => done(false, 403, "Invalid Twilio signature or call context"));
+    },
+  });
   wsServer.on("connection", (socket) => {
     socket.on("message", (rawMessage) => {
       void handleConversationRelay(socket, rawMessage, config, supabase.service);

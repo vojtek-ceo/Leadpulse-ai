@@ -229,7 +229,7 @@ create table if not exists public.calls (
   constraint calls_lead_org_fk
     foreign key (lead_id, organization_id)
     references public.leads(id, organization_id)
-    on delete set null,
+    on delete set null (lead_id),
   constraint calls_org_demo_fk
     foreign key (organization_id, is_demo)
     references public.organizations(id, is_demo)
@@ -263,11 +263,11 @@ create table if not exists public.call_idempotency_keys (
   constraint call_idempotency_lead_org_fk
     foreign key (lead_id, organization_id)
     references public.leads(id, organization_id)
-    on delete set null,
+    on delete set null (lead_id),
   constraint call_idempotency_call_org_fk
     foreign key (call_id, organization_id)
     references public.calls(id, organization_id)
-    on delete set null,
+    on delete set null (call_id),
   constraint call_idempotency_response_object_check
     check (jsonb_typeof(response_json) = 'object')
 );
@@ -317,7 +317,7 @@ create table if not exists public.availability_slots (
   constraint availability_slots_call_org_fk
     foreign key (booked_call_id, organization_id)
     references public.calls(id, organization_id)
-    on delete set null,
+    on delete set null (booked_call_id),
   constraint availability_slots_org_demo_fk
     foreign key (organization_id, is_demo)
     references public.organizations(id, is_demo)
@@ -360,7 +360,7 @@ create table if not exists public.appointments (
   constraint appointments_call_org_fk
     foreign key (call_id, organization_id)
     references public.calls(id, organization_id)
-    on delete set null
+    on delete set null (call_id)
 );
 create unique index if not exists appointments_confirmed_slot_unique
   on public.appointments (organization_id, slot_id)
@@ -393,7 +393,7 @@ create index if not exists tool_executions_org_call_idx
 
 create table if not exists public.trust_events (
   id uuid primary key default gen_random_uuid(),
-  organization_id uuid not null references public.organizations(id) on delete cascade,
+  organization_id uuid not null references public.organizations(id) on delete restrict,
   call_id uuid,
   lead_id uuid,
   event_type text not null,
@@ -404,11 +404,11 @@ create table if not exists public.trust_events (
   constraint trust_events_call_org_fk
     foreign key (call_id, organization_id)
     references public.calls(id, organization_id)
-    on delete cascade,
+    on delete set null (call_id),
   constraint trust_events_lead_org_fk
     foreign key (lead_id, organization_id)
     references public.leads(id, organization_id)
-    on delete cascade,
+    on delete set null (lead_id),
   constraint trust_events_metadata_object_check
     check (jsonb_typeof(metadata_json) = 'object')
 );
@@ -417,7 +417,114 @@ create index if not exists trust_events_org_created_idx
 create index if not exists trust_events_call_idx
   on public.trust_events (call_id);
 
+alter table public.trust_events
+  drop constraint if exists trust_events_organization_id_fkey;
+alter table public.trust_events
+  add constraint trust_events_organization_id_fkey
+  foreign key (organization_id)
+  references public.organizations(id)
+  on delete restrict;
+
+-- Re-apply selective SET NULL actions on reruns/older versions without nulling tenant IDs.
+alter table public.calls drop constraint if exists calls_lead_org_fk;
+alter table public.calls add constraint calls_lead_org_fk
+  foreign key (lead_id, organization_id)
+  references public.leads(id, organization_id)
+  on delete set null (lead_id);
+
+alter table public.call_idempotency_keys drop constraint if exists call_idempotency_lead_org_fk;
+alter table public.call_idempotency_keys add constraint call_idempotency_lead_org_fk
+  foreign key (lead_id, organization_id)
+  references public.leads(id, organization_id)
+  on delete set null (lead_id);
+alter table public.call_idempotency_keys drop constraint if exists call_idempotency_call_org_fk;
+alter table public.call_idempotency_keys add constraint call_idempotency_call_org_fk
+  foreign key (call_id, organization_id)
+  references public.calls(id, organization_id)
+  on delete set null (call_id);
+
+alter table public.availability_slots drop constraint if exists availability_slots_call_org_fk;
+alter table public.availability_slots add constraint availability_slots_call_org_fk
+  foreign key (booked_call_id, organization_id)
+  references public.calls(id, organization_id)
+  on delete set null (booked_call_id);
+
+alter table public.appointments drop constraint if exists appointments_call_org_fk;
+alter table public.appointments add constraint appointments_call_org_fk
+  foreign key (call_id, organization_id)
+  references public.calls(id, organization_id)
+  on delete set null (call_id);
+
+alter table public.trust_events drop constraint if exists trust_events_call_org_fk;
+alter table public.trust_events add constraint trust_events_call_org_fk
+  foreign key (call_id, organization_id)
+  references public.calls(id, organization_id)
+  on delete set null (call_id);
+alter table public.trust_events drop constraint if exists trust_events_lead_org_fk;
+alter table public.trust_events add constraint trust_events_lead_org_fk
+  foreign key (lead_id, organization_id)
+  references public.leads(id, organization_id)
+  on delete set null (lead_id);
+
 -- Membership helper for tenant RLS. It is SECURITY DEFINER to avoid circular RLS checks.
+create or replace function public.create_organization_for_current_user(
+  p_name text,
+  p_slug text,
+  p_industry text default null,
+  p_default_language text default 'en-US',
+  p_timezone text default 'UTC'
+)
+returns uuid
+language plpgsql
+security definer
+set search_path = public, pg_temp
+as $$
+declare
+  v_user_id uuid := auth.uid();
+  v_organization_id uuid;
+begin
+  if v_user_id is null then
+    raise exception 'authentication is required';
+  end if;
+  if p_name is null or btrim(p_name) = '' or p_slug is null or btrim(p_slug) = '' then
+    raise exception 'organization name and slug are required';
+  end if;
+  if p_default_language not in ('en-US', 'cs-CZ') then
+    raise exception 'unsupported organization language';
+  end if;
+
+  insert into public.organizations (
+    name, slug, industry, default_language, timezone, is_demo
+  )
+  values (
+    btrim(p_name), lower(btrim(p_slug)), nullif(btrim(p_industry), ''),
+    p_default_language, coalesce(nullif(btrim(p_timezone), ''), 'UTC'), false
+  )
+  returning id into v_organization_id;
+
+  insert into public.organization_members (organization_id, user_id, role)
+  values (v_organization_id, v_user_id, 'owner');
+
+  return v_organization_id;
+end;
+$$;
+
+create or replace function public.is_org_admin(p_organization_id uuid)
+returns boolean
+language sql
+stable
+security definer
+set search_path = public, pg_temp
+as $$
+  select exists (
+    select 1
+    from public.organization_members
+    where organization_id = p_organization_id
+      and user_id = auth.uid()
+      and role in ('owner', 'admin')
+  );
+$$;
+
 create or replace function public.is_org_member(p_organization_id uuid)
 returns boolean
 language sql
@@ -436,6 +543,12 @@ $$;
 revoke execute on function public.is_org_member(uuid) from public, anon;
 grant execute on function public.is_org_member(uuid) to authenticated;
 grant execute on function public.is_org_member(uuid) to service_role;
+revoke execute on function public.is_org_admin(uuid) from public, anon;
+grant execute on function public.is_org_admin(uuid) to authenticated, service_role;
+revoke execute on function public.create_organization_for_current_user(text, text, text, text, text)
+  from public, anon;
+grant execute on function public.create_organization_for_current_user(text, text, text, text, text)
+  to authenticated;
 
 alter table public.organizations enable row level security;
 alter table public.organization_members enable row level security;
@@ -459,55 +572,22 @@ create policy organizations_member_select on public.organizations
   using (public.is_org_member(id));
 
 drop policy if exists organizations_member_insert on public.organizations;
-create policy organizations_member_insert on public.organizations
-  for insert to authenticated
-  with check (is_demo = false);
 
 drop policy if exists organizations_owner_update on public.organizations;
 create policy organizations_owner_update on public.organizations
   for update to authenticated
-  using (
-    exists (
-      select 1 from public.organization_members
-      where organization_id = organizations.id
-        and user_id = auth.uid()
-        and role in ('owner', 'admin')
-    )
-  )
-  with check (
-    exists (
-      select 1 from public.organization_members
-      where organization_id = organizations.id
-        and user_id = auth.uid()
-        and role in ('owner', 'admin')
-    )
-  );
+  using (public.is_org_admin(id))
+  with check (public.is_org_admin(id));
 
 drop policy if exists organization_members_select on public.organization_members;
 create policy organization_members_select on public.organization_members
   for select to authenticated
-  using (
-    user_id = auth.uid()
-    or exists (
-      select 1 from public.organization_members m
-      where m.organization_id = organization_members.organization_id
-        and m.user_id = auth.uid()
-        and m.role in ('owner', 'admin')
-    )
-  );
+  using (user_id = auth.uid() or public.is_org_admin(organization_id));
 
 drop policy if exists organization_members_insert on public.organization_members;
 create policy organization_members_insert on public.organization_members
   for insert to authenticated
-  with check (
-    user_id = auth.uid()
-    or exists (
-      select 1 from public.organization_members m
-      where m.organization_id = organization_members.organization_id
-        and m.user_id = auth.uid()
-        and m.role in ('owner', 'admin')
-    )
-  );
+  with check (public.is_org_admin(organization_id));
 
 -- Generic tenant-scoped policies for operational tables.
 do $$
@@ -532,13 +612,22 @@ begin
       table_name
     );
     execute format(
-      'create policy %I on public.%I for all to authenticated using (public.is_org_member(organization_id)) with check (public.is_org_member(organization_id))',
+      'create policy %I on public.%I for select to authenticated using (public.is_org_member(organization_id))',
       table_name || '_tenant',
       table_name
     );
   end loop;
 end;
 $$;
+
+revoke insert, update, delete on public.agent_configs from anon, authenticated;
+revoke insert, update, delete on public.leads from anon, authenticated;
+revoke insert, update, delete on public.consent_audit from anon, authenticated;
+revoke insert, update, delete on public.calls from anon, authenticated;
+revoke insert, update, delete on public.call_idempotency_keys from anon, authenticated;
+revoke insert, update, delete on public.transcript_turns from anon, authenticated;
+revoke insert, update, delete on public.availability_slots from anon, authenticated;
+revoke insert, update, delete on public.appointments from anon, authenticated;
 
 drop policy if exists integration_audit_logs_member_select on public.integration_audit_logs;
 create policy integration_audit_logs_member_select on public.integration_audit_logs
@@ -558,6 +647,7 @@ create policy trust_events_member_select on public.trust_events
 revoke insert, update, delete on public.integration_audit_logs from anon, authenticated;
 revoke insert, update, delete on public.tool_executions from anon, authenticated;
 revoke insert, update, delete on public.trust_events from anon, authenticated;
+revoke all on table public.organization_integrations from anon, authenticated;
 
 -- Client column privileges protect integration secrets from direct reads and writes.
 revoke select (account_sid, api_key_sid, encrypted_secret, webhook_signing_secret_enc)
@@ -708,10 +798,179 @@ begin
 end;
 $$;
 
+create or replace function public.reserve_callback_dispatch_atomic(
+  p_organization_id uuid,
+  p_lead_id uuid,
+  p_idempotency_key text,
+  p_request_hash text
+)
+returns jsonb
+language plpgsql
+security definer
+set search_path = public, pg_temp
+as $$
+declare
+  v_lead public.leads%rowtype;
+  v_org public.organizations%rowtype;
+  v_existing public.call_idempotency_keys%rowtype;
+  v_call_id uuid;
+begin
+  if p_organization_id is null or p_lead_id is null
+     or p_idempotency_key is null or length(p_idempotency_key) > 160
+     or p_request_hash is null or length(p_request_hash) <> 64 then
+    raise exception 'valid callback dispatch identifiers are required';
+  end if;
+
+  select * into v_lead
+  from public.leads
+  where id = p_lead_id and organization_id = p_organization_id
+  for update;
+  if not found then
+    raise exception 'callback lead not found';
+  end if;
+  if v_lead.consent_status <> 'callback_requested'
+     or v_lead.callback_status <> 'scheduled'
+     or v_lead.scheduled_callback_at is null
+     or v_lead.scheduled_callback_at > timezone('utc', now())
+     or btrim(coalesce(v_lead.callback_purpose, '')) = '' then
+    raise exception 'callback is not currently authorized and due';
+  end if;
+  if not exists (
+    select 1
+    from public.consent_audit ca
+    where ca.organization_id = p_organization_id
+      and ca.lead_id = p_lead_id
+      and ca.consent_status = 'callback_requested'
+      and ca.purpose = v_lead.callback_purpose
+      and ca.recorded_at <= timezone('utc', now())
+  ) then
+    raise exception 'matching callback consent audit is required';
+  end if;
+
+  select * into v_existing
+  from public.call_idempotency_keys
+  where organization_id = p_organization_id
+    and idempotency_key = p_idempotency_key
+  for update;
+  if found then
+    if v_existing.request_hash <> p_request_hash then
+      raise exception 'callback idempotency key request mismatch';
+    end if;
+    return jsonb_build_object(
+      'reserved', false,
+      'state', v_existing.state,
+      'callId', v_existing.call_id,
+      'response', v_existing.response_json
+    );
+  end if;
+
+  select * into v_org
+  from public.organizations
+  where id = p_organization_id;
+  if not found then
+    raise exception 'callback organization not found';
+  end if;
+
+  insert into public.calls (
+    organization_id, lead_id, language, status, is_demo
+  )
+  values (
+    p_organization_id, p_lead_id, v_org.default_language, 'initiated', v_org.is_demo
+  )
+  returning id into v_call_id;
+
+  insert into public.call_idempotency_keys (
+    organization_id, idempotency_key, lead_id, call_id,
+    request_hash, state, response_json
+  )
+  values (
+    p_organization_id, p_idempotency_key, p_lead_id, v_call_id,
+    p_request_hash, 'in_progress', '{}'::jsonb
+  );
+
+  return jsonb_build_object('reserved', true, 'state', 'in_progress', 'callId', v_call_id);
+end;
+$$;
+
+create or replace function public.schedule_callback_atomic(
+  p_organization_id uuid,
+  p_lead_id uuid,
+  p_call_id uuid,
+  p_scheduled_callback_at timestamptz,
+  p_callback_purpose text,
+  p_source text default 'conversation',
+  p_evidence_ref text default null
+)
+returns boolean
+language plpgsql
+security definer
+set search_path = public, pg_temp
+as $$
+declare
+  v_lead public.leads%rowtype;
+begin
+  if p_organization_id is null or p_lead_id is null or p_call_id is null
+     or p_scheduled_callback_at is null
+     or p_scheduled_callback_at <= timezone('utc', now())
+     or p_callback_purpose is null
+     or btrim(p_callback_purpose) = ''
+     or length(p_callback_purpose) > 240 then
+    raise exception 'valid future callback time and purpose are required';
+  end if;
+
+  select * into v_lead
+  from public.leads
+  where id = p_lead_id and organization_id = p_organization_id
+  for update;
+  if not found then
+    raise exception 'callback lead not found';
+  end if;
+  if v_lead.consent_status = 'do_not_call' or v_lead.status = 'Do Not Call' then
+    raise exception 'do-not-call lead cannot schedule a callback';
+  end if;
+  if not exists (
+    select 1 from public.calls
+    where id = p_call_id and organization_id = p_organization_id
+      and (lead_id is null or lead_id = p_lead_id)
+  ) then
+    raise exception 'callback call context does not match the lead';
+  end if;
+
+  insert into public.consent_audit (
+    organization_id, lead_id, consent_status, source, purpose, evidence_ref
+  )
+  values (
+    p_organization_id,
+    p_lead_id,
+    'callback_requested',
+    coalesce(nullif(btrim(p_source), ''), 'conversation'),
+    btrim(p_callback_purpose),
+    p_evidence_ref
+  );
+
+  update public.leads
+  set consent_status = 'callback_requested',
+      scheduled_callback_at = p_scheduled_callback_at,
+      callback_purpose = btrim(p_callback_purpose),
+      callback_status = 'scheduled',
+      updated_at = timezone('utc', now())
+  where id = p_lead_id and organization_id = p_organization_id;
+  return true;
+end;
+$$;
+
 revoke execute on function public.book_slot_atomic(uuid, uuid, uuid, uuid, text) from public, anon, authenticated;
 revoke execute on function public.cancel_appointment_atomic(uuid, uuid) from public, anon, authenticated;
+revoke execute on function public.reserve_callback_dispatch_atomic(uuid, uuid, text, text)
+  from public, anon, authenticated;
 grant execute on function public.book_slot_atomic(uuid, uuid, uuid, uuid, text) to service_role;
 grant execute on function public.cancel_appointment_atomic(uuid, uuid) to service_role;
+grant execute on function public.reserve_callback_dispatch_atomic(uuid, uuid, text, text)
+  to service_role;
+revoke execute on function public.schedule_callback_atomic(uuid, uuid, uuid, timestamptz, text, text, text)
+  from public, anon, authenticated;
+grant execute on function public.schedule_callback_atomic(uuid, uuid, uuid, timestamptz, text, text, text)
+  to service_role;
 
 -- Idempotent demo seed data.
 do $$
@@ -771,8 +1030,8 @@ begin
   )
   select
     v_org_id,
-    timezone('utc', now()) + (n * interval '1 day') + interval '9 hours',
-    timezone('utc', now()) + (n * interval '1 day') + interval '10 hours',
+    timestamptz '2035-01-01 09:00:00+00' + ((n - 1) * interval '1 day'),
+    timestamptz '2035-01-01 10:00:00+00' + ((n - 1) * interval '1 day'),
     true
   from generate_series(1, 14) as n
   on conflict (organization_id, starts_at, ends_at) do nothing;

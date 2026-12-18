@@ -10,6 +10,7 @@ export type ConversationState = {
   customer_sentiment: "neutral" | "positive" | "frustrated" | "angry";
   handoff_requested: boolean;
   do_not_call_requested: boolean;
+  callback_requested: boolean;
   clarification_attempts: number;
   repeated_question_count: number;
 };
@@ -27,6 +28,7 @@ export function createConversationState(facts: string[] = []): ConversationState
     customer_sentiment: "neutral",
     handoff_requested: false,
     do_not_call_requested: false,
+    callback_requested: false,
     clarification_attempts: 0,
     repeated_question_count: 0,
   };
@@ -46,6 +48,12 @@ export function updateFromUtterance(
   if (/\b(human|employee|person|representative|live transfer|člověk|operátor|živý)\b/.test(text)) {
     next.handoff_requested = true;
     next.active_task = "handoff";
+  }
+  if (/\b(call me back|callback|call back|return my call|zavolejte mi zpět|zavolejte zpět|ozvěte se mi)\b/.test(text)) {
+    next.callback_requested = true;
+    if (!next.handoff_requested && !next.do_not_call_requested) {
+      next.active_task = "callback";
+    }
   }
   if (/\b(frustrated|angry|ridiculous|terrible|fed up|naštvan|nepochopen|nevolejte)\b/.test(text)) {
     next.customer_sentiment = "angry";

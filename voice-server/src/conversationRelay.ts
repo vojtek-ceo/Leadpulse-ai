@@ -1,5 +1,5 @@
 import type { WebSocket } from "ws";
-import { GoogleGenAI } from "@google/genai";
+import { GoogleGenAI, type Content, type FunctionCall, type Part } from "@google/genai";
 import type { SupabaseClient } from "@supabase/supabase-js";
 import type { AppConfig } from "./config.js";
 import { decryptSecret } from "./crypto.js";
@@ -12,6 +12,7 @@ import { buildAlexPrompt } from "./prompts/alex.js";
 import { executeTool, toolDeclarations, type ToolContext } from "./toolLayer.js";
 import { localeSchema, voiceSchema } from "./validators.js";
 import { log } from "./logger.js";
+import { buildFunctionResponseTurn } from "./geminiTools.js";
 
 type RelaySetup = {
   organizationId: string;
@@ -29,7 +30,7 @@ type Session = {
   voice: string | null;
   consentStatus: string;
   state: ConversationState;
-  history: Array<{ role: "user" | "model"; parts: Array<{ text: string }> }>;
+  history: Content[];
   generation: number;
   interrupted: boolean;
 };
@@ -89,7 +90,7 @@ export async function handleConversationRelay(
     try {
       const { data: call, error: callError } = await supabase
         .from("calls")
-        .select("id, organization_id, lead_id, language, is_demo")
+        .select("id, organization_id, lead_id, call_sid, language, is_demo")
         .eq("id", setup.callId)
         .eq("organization_id", setup.organizationId)
         .maybeSingle();
@@ -131,7 +132,7 @@ export async function handleConversationRelay(
         call.lead_id
           ? supabase
               .from("leads")
-              .select("consent_status")
+              .select("consent_status, callback_purpose")
               .eq("id", call.lead_id)
               .eq("organization_id", setup.organizationId)
               .maybeSingle()
@@ -150,6 +151,12 @@ export async function handleConversationRelay(
             typeof item === "string")
         : [];
       const state = createConversationState(allowedFacts);
+      if (leadResult.data?.consent_status === "callback_requested" &&
+          typeof leadResult.data.callback_purpose === "string") {
+        state.current_customer_intent = `Requested callback: ${leadResult.data.callback_purpose}`;
+        state.original_customer_goal = "requested_callback";
+        state.active_task = "callback";
+      }
       const session: Session = {
         organizationId: setup.organizationId,
         callId: setup.callId,
@@ -193,6 +200,25 @@ export async function handleConversationRelay(
   if (type === "interrupt") {
     session.generation += 1;
     session.interrupted = true;
+    const partialUtterance = typeof message.utteranceUntilInterrupt === "string"
+      ? message.utteranceUntilInterrupt.trim()
+      : "";
+    if (partialUtterance) {
+      void supabase.from("transcript_turns").insert({
+        organization_id: session.organizationId,
+        call_id: session.callId,
+        speaker: "caller",
+        text: partialUtterance,
+        interrupted: true,
+      }).then(({ error }) => {
+        if (error) {
+          log("warn", "interrupted_transcript_persist_failed", {
+            organizationId: session.organizationId,
+            callId: session.callId,
+          });
+        }
+      });
+    }
     return;
   }
   if (type === "stop") {
@@ -206,12 +232,8 @@ export async function handleConversationRelay(
   }
   if (type !== "prompt") return;
 
-  const utterance = typeof message.voice !== "undefined"
-    ? typeof message.voice === "string"
-      ? message.voice
-      : typeof message.text === "string"
-        ? message.text
-        : ""
+  const utterance = typeof message.voicePrompt === "string"
+    ? message.voicePrompt
     : typeof message.text === "string"
       ? message.text
       : typeof message.transcript === "string"
@@ -243,6 +265,7 @@ async function processPrompt(
         callId: session.callId,
         leadId: session.leadId,
         isDemo: session.isDemo,
+        language: session.language,
         consentStatus: session.consentStatus,
         state: session.state,
       },
@@ -308,80 +331,107 @@ async function processPrompt(
   });
 
   try {
-    const stream = await ai.models.generateContentStream({
-      model: config.GEMINI_MODEL,
-      contents: session.history,
-      config: {
-        systemInstruction,
-        tools: [{ functionDeclarations: toolDeclarations }],
-      },
-    });
-
     let emitted = "";
-    for await (const chunk of stream) {
-      if (session.generation !== generation || session.interrupted) break;
-      const calls = chunk.functionCalls;
-      if (calls?.length) {
-        for (const call of calls) {
-          const toolName = call.name ?? "";
-          const args = (call.args ?? {}) as Record<string, unknown>;
-          const context: ToolContext = {
-            organizationId: session.organizationId,
-            callId: session.callId,
-            leadId: session.leadId,
-            isDemo: session.isDemo,
-            consentStatus: session.consentStatus,
-            state: session.state,
-          };
-          const result = await executeTool(
-            supabase,
-            config,
-            context,
-            toolName,
-            args,
-          );
-          session.history.push({
-            role: "model",
-            parts: [{ text: `Tool ${toolName}: ${JSON.stringify(result)}` }],
-          });
-        }
+    let completed = false;
+    for (let toolRound = 0; toolRound < 4; toolRound += 1) {
+      const stream = await ai.models.generateContentStream({
+        model: config.GEMINI_MODEL,
+        contents: session.history,
+        config: {
+          systemInstruction,
+          tools: [{ functionDeclarations: toolDeclarations }],
+        },
+      });
 
-        const followUp = await ai.models.generateContentStream({
-          model: config.GEMINI_MODEL,
-          contents: session.history,
-          config: {
-            systemInstruction,
-            tools: [{ functionDeclarations: toolDeclarations }],
-          },
-        });
-        for await (const followChunk of followUp) {
-          if (session.generation !== generation || session.interrupted) break;
-          const text = followChunk.text;
-          if (text) {
-            emitted += text;
-            sendText(socket, text, false);
+      const modelParts: Part[] = [];
+      const calls: FunctionCall[] = [];
+      const seenCalls = new Set<string>();
+      for await (const chunk of stream) {
+        if (session.generation !== generation || session.interrupted) break;
+        const parts = chunk.candidates?.[0]?.content?.parts ?? [];
+        for (const part of parts) {
+          if (part.functionCall) {
+            const call = part.functionCall;
+            const key = call.id ?? `${call.name}:${JSON.stringify(call.args ?? {})}`;
+            if (!seenCalls.has(key)) {
+              seenCalls.add(key);
+              modelParts.push(part);
+              calls.push(call);
+            }
+          } else {
+            modelParts.push(part);
           }
         }
-      } else {
+        if (calls.length > 0) continue;
+
         const text = chunk.text;
         if (text) {
           emitted += text;
           sendText(socket, text, false);
         }
       }
+
+      if (session.generation !== generation || session.interrupted) return;
+      if (calls.length === 0) {
+        if (emitted) {
+          session.history.push({ role: "model", parts: [{ text: emitted }] });
+        }
+        completed = true;
+        break;
+      }
+
+      session.history.push({ role: "model", parts: modelParts });
+      const results: Record<string, unknown>[] = [];
+      for (const call of calls) {
+        const context: ToolContext = {
+          organizationId: session.organizationId,
+          callId: session.callId,
+          leadId: session.leadId,
+          isDemo: session.isDemo,
+          language: session.language,
+          consentStatus: session.consentStatus,
+          state: session.state,
+        };
+        const result = await executeTool(
+          supabase,
+          config,
+          context,
+          call.name ?? "",
+          call.args ?? {},
+        );
+        results.push(result);
+        if (result.transferQueued === true) {
+          if (socket.readyState === socket.OPEN) {
+            socket.send(JSON.stringify({
+              type: "end",
+              handoffData: JSON.stringify({
+                reasonCode: "live-agent-handoff",
+                callReference: session.callId,
+              }),
+            }));
+          }
+          sessions.delete(session.callId);
+          return;
+        }
+      }
+      session.history.push(
+        ...buildFunctionResponseTurn(modelParts, calls, results).slice(1),
+      );
     }
 
     if (session.generation === generation && !session.interrupted) {
+      if (!completed) {
+        emitted += session.language === "cs-CZ"
+          ? "Omlouvám se, tento krok se nepodařilo dokončit. Mohu vám nabídnout lidskou pomoc."
+          : "I could not complete that step. I can offer help from a person.";
+        sendText(socket, emitted, false);
+      }
       if (!emitted) {
         emitted = session.language === "cs-CZ"
           ? "Mohu to ověřit a pomoci vám."
           : "I can verify that and help you.";
       }
       sendText(socket, "", true);
-      session.history.push({
-        role: "model",
-        parts: [{ text: emitted }],
-      });
       await supabase.from("transcript_turns").insert({
         organization_id: session.organizationId,
         call_id: session.callId,

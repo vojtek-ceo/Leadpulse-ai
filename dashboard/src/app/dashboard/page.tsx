@@ -56,32 +56,19 @@ export default function DashboardPage() {
       setStatus("Organization name is required.");
       return;
     }
-    const organizationId = crypto.randomUUID();
-    const { error } = await supabase
-      .from("organizations")
-      .insert({
-        id: organizationId,
-        name: orgName.trim(),
-        slug: orgName.trim().toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, ""),
-        industry: "Custom",
-        default_language: "en-US",
-        timezone: "UTC",
-        is_demo: false,
-      });
-    if (error) {
+    const slug = orgName.trim().toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "");
+    const { data: organizationId, error } = await supabase.rpc(
+      "create_organization_for_current_user",
+      {
+        p_name: orgName.trim(),
+        p_slug: slug,
+        p_industry: "Custom",
+        p_default_language: "en-US",
+        p_timezone: "UTC",
+      },
+    );
+    if (error || typeof organizationId !== "string") {
       setStatus(error?.message ?? "Could not create organization.");
-      return;
-    }
-    const user = await supabase.auth.getUser();
-    if (!user.data.user) {
-      setStatus("Authentication expired.");
-      return;
-    }
-    const membership = await supabase
-      .from("organization_members")
-      .insert({ organization_id: organizationId, user_id: user.data.user.id, role: "owner" });
-    if (membership.error) {
-      setStatus(membership.error.message);
       return;
     }
     await loadOrganizations();

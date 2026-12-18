@@ -11,6 +11,7 @@ export type ToolContext = {
   callId: string;
   leadId: string | null;
   isDemo: boolean;
+  language: string;
   consentStatus: string;
   state: ConversationState;
 };
@@ -97,15 +98,26 @@ async function audit(
   result: Record<string, unknown>,
   durationMs: number,
 ) {
-  await supabase.from("tool_executions").insert({
+  const safeArgs = Object.fromEntries(
+    Object.entries(args).map(([key, value]) => [
+      key,
+      ["fullName", "company", "budgetNotes", "callbackPurpose", "reason", "evidenceRef"]
+        .includes(key)
+        ? "[REDACTED]"
+        : value,
+    ]),
+  );
+  const execution = await supabase.from("tool_executions").insert({
     organization_id: context.organizationId,
     call_id: context.callId,
     tool_name: toolName,
-    arguments_json: args,
+    arguments_json: safeArgs,
     result_json: result,
     duration_ms: durationMs,
   });
-  await supabase.from("trust_events").insert({
+  if (execution.error) throw new Error("Could not persist tool execution audit");
+
+  const trustEvent = await supabase.from("trust_events").insert({
     organization_id: context.organizationId,
     call_id: context.callId,
     lead_id: context.leadId,
@@ -114,6 +126,7 @@ async function audit(
     reason: typeof result.reason === "string" ? result.reason : null,
     metadata_json: { toolName },
   });
+  if (trustEvent.error) throw new Error("Could not persist trust event audit");
 }
 
 export async function executeTool(
@@ -181,7 +194,7 @@ export async function executeTool(
               if (integration && config.TWILIO_FROM_PHONE_NUMBER) {
                 await createTwilioClient(integration, config).messages.create({
                   to: lead.data.phone,
-                    from: config.TWILIO_FROM_PHONE_NUMBER,
+                  from: config.TWILIO_FROM_PHONE_NUMBER,
                   body: "Your appointment request is confirmed.",
                 });
               }
@@ -228,48 +241,70 @@ export async function executeTool(
         const callbackPurpose = typeof args.callbackPurpose === "string"
           ? args.callbackPurpose.trim()
           : "";
-        if (!scheduledCallbackAt || !callbackPurpose) throw new Error("Callback details are required");
-        const { error } = await supabase
-          .from("leads")
-          .update({
-            scheduled_callback_at: scheduledCallbackAt,
-            callback_purpose: callbackPurpose,
-            callback_status: "scheduled",
-          })
-          .eq("id", context.leadId)
-          .eq("organization_id", context.organizationId)
-          .eq("consent_status", "callback_requested");
+        const scheduledAt = Date.parse(scheduledCallbackAt);
+        if (!Number.isFinite(scheduledAt) || scheduledAt <= Date.now() ||
+            !callbackPurpose || callbackPurpose.length > 240) {
+          throw new Error("A future callback time and purpose are required");
+        }
+        const { data: scheduled, error } = await supabase.rpc(
+          "schedule_callback_atomic",
+          {
+            p_organization_id: context.organizationId,
+            p_lead_id: context.leadId,
+            p_call_id: context.callId,
+            p_scheduled_callback_at: scheduledCallbackAt,
+            p_callback_purpose: callbackPurpose,
+            p_source: "conversation",
+            p_evidence_ref: `call:${context.callId}`,
+          },
+        );
         if (error) throw error;
-        result = { allowed: true, scheduled: true };
+        result = { allowed: true, scheduled: scheduled === true };
       }
     } else if (toolName === "handoff_to_human") {
       context.state.handoff_requested = true;
       context.state.active_task = "handoff";
-      await supabase.from("trust_events").insert({
+      const { data: agent, error } = await supabase
+        .from("agent_configs")
+        .select("handoff_phone")
+        .eq("organization_id", context.organizationId)
+        .eq("language", context.language)
+        .eq("is_active", true)
+        .maybeSingle();
+      if (error) throw error;
+      const destinationConfigured =
+        typeof agent?.handoff_phone === "string" &&
+        /^\+[1-9]\d{1,14}$/.test(agent.handoff_phone);
+      const { error: handoffAuditError } = await supabase.from("trust_events").insert({
         organization_id: context.organizationId,
         call_id: context.callId,
         lead_id: context.leadId,
         event_type: "human_handoff_requested",
-        decision: "accepted",
-        reason: typeof args.reason === "string" ? args.reason : "Customer requested help",
-        metadata_json: { liveTransfer: false, notificationOnly: true },
+        decision: destinationConfigured ? "transfer_queued" : "destination_unavailable",
+        reason: "Caller requested human assistance.",
+        metadata_json: { destinationConfigured },
       });
+      if (handoffAuditError) throw handoffAuditError;
       result = {
         allowed: true,
         handoffRequested: true,
-        liveTransfer: false,
-        notificationScheduled: true,
+        transferQueued: destinationConfigured,
+        transferUnavailable: !destinationConfigured,
       };
     } else if (toolName === "mark_do_not_call") {
       if (!context.leadId) {
         result = { allowed: false, reason: "No lead is associated with this call." };
       } else {
-        await supabase
+        const { data: updatedLead, error: leadError } = await supabase
           .from("leads")
           .update({ consent_status: "do_not_call", status: "Do Not Call" })
           .eq("id", context.leadId)
-          .eq("organization_id", context.organizationId);
-        await supabase.from("consent_audit").insert({
+          .eq("organization_id", context.organizationId)
+          .select("id")
+          .maybeSingle();
+        if (leadError) throw leadError;
+        if (!updatedLead) throw new Error("Could not update opted-out lead");
+        const { error: consentAuditError } = await supabase.from("consent_audit").insert({
           organization_id: context.organizationId,
           lead_id: context.leadId,
           consent_status: "do_not_call",
@@ -277,6 +312,7 @@ export async function executeTool(
           purpose: "outbound_calls",
           evidence_ref: typeof args.evidenceRef === "string" ? args.evidenceRef : "voice-request",
         });
+        if (consentAuditError) throw consentAuditError;
         context.state.do_not_call_requested = true;
         context.state.active_task = "opt_out";
         result = { allowed: true, doNotCall: true };

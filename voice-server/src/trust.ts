@@ -11,7 +11,7 @@ export function evaluateToolTrust(
   toolName: string,
   consentStatus: string,
 ): TrustDecision {
-  if (toolName === "mark_do_not_call") {
+  if (state.do_not_call_requested && toolName === "mark_do_not_call") {
     return { allowed: true, decision: "allow", reason: "Explicit opt-out is authorized." };
   }
   if (state.do_not_call_requested) {
@@ -19,6 +19,13 @@ export function evaluateToolTrust(
       allowed: false,
       decision: "lock",
       reason: "Do-not-call lock prohibits sales and outbound tools.",
+    };
+  }
+  if (toolName === "mark_do_not_call") {
+    return {
+      allowed: false,
+      decision: "reject",
+      reason: "An explicit opt-out request has not been detected.",
     };
   }
   if (state.handoff_requested) {
@@ -29,6 +36,23 @@ export function evaluateToolTrust(
       allowed: false,
       decision: "lock",
       reason: "Human handoff priority prohibits other customer-action tools.",
+    };
+  }
+  if (toolName === "handoff_to_human") {
+    return {
+      allowed: false,
+      decision: "reject",
+      reason: "A human handoff request has not been detected.",
+    };
+  }
+  if (
+    (state.customer_sentiment === "frustrated" || state.customer_sentiment === "angry") &&
+    ["book_appointment", "save_lead", "schedule_callback"].includes(toolName)
+  ) {
+    return {
+      allowed: false,
+      decision: "lock",
+      reason: "Customer frustration pauses sales and booking actions.",
     };
   }
   if (toolName === "book_appointment" && consentStatus !== "granted" && consentStatus !== "callback_requested") {
@@ -45,11 +69,14 @@ export function evaluateToolTrust(
       reason: "Lead data changes are blocked for opted-out customers.",
     };
   }
-  if (toolName === "schedule_callback" && consentStatus !== "callback_requested") {
+  if (
+    toolName === "schedule_callback" &&
+    (!state.callback_requested || consentStatus === "do_not_call")
+  ) {
     return {
       allowed: false,
       decision: "reject",
-      reason: "Callback requires separate callback_requested consent.",
+      reason: "An explicit callback request is required and cannot override do-not-call.",
     };
   }
   return { allowed: true, decision: "allow", reason: "Tool permitted by backend policy." };
