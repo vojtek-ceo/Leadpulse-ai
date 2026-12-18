@@ -3,7 +3,7 @@ import "./globals.css";
 
 export const metadata: Metadata = {
   title: "Leadpulse AI",
-  description: "Lead automation operations dashboard",
+  description: "AI voice and lead operations platform",
 };
 
 export default function RootLayout({

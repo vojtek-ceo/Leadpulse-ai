@@ -2,6 +2,8 @@
 
 import { useEffect, useState } from "react";
 import { createSupabaseBrowser } from "@/lib/supabase/browser";
+import { AppShell } from "@/components/app-shell";
+import { Button, EmptyState, LoadingState, Panel, StatusBadge } from "@/components/ui";
 
 type Organization = { id: string; name: string; is_demo: boolean };
 type Lead = { id: string; full_name: string | null; phone: string | null; status: string; consent_status: string };
@@ -15,6 +17,7 @@ export default function DashboardPage() {
   const [leads, setLeads] = useState<Lead[]>([]);
   const [calls, setCalls] = useState<Call[]>([]);
   const [status, setStatus] = useState("");
+  const [loading, setLoading] = useState(true);
 
   const [twilio, setTwilio] = useState({
     accountSid: "", apiKeySid: "", apiKeySecret: "", webhookSigningSecret: "", mode: "production",
@@ -31,6 +34,7 @@ export default function DashboardPage() {
       .select("id,name,is_demo")
       .order("name");
     setOrganizations((data as Organization[]) ?? []);
+    setLoading(false);
   }
 
   async function loadData(orgId: string) {
@@ -46,7 +50,7 @@ export default function DashboardPage() {
   useEffect(() => {
     supabase.auth.getSession().then(({ data }) => {
       if (!data.session) window.location.assign("/");
-      else loadOrganizations();
+      else void loadOrganizations();
     });
   }, []);
 
@@ -129,14 +133,22 @@ export default function DashboardPage() {
   }
 
   return (
-    <main>
-      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
-        <h1>Leadpulse Dashboard</h1>
-        <button className="secondary" onClick={signOut}>Sign out</button>
-      </div>
-
-      <section className="card">
-        <h2>Organization</h2>
+    <AppShell
+      organizationName={organizations.find((item) => item.id === organizationId)?.name ?? orgName}
+      organizationIsDemo={organizations.find((item) => item.id === organizationId)?.is_demo ?? false}
+      pageTitle="Command Center"
+      onSignOut={signOut}
+    >
+      {loading ? (
+        <LoadingState label="Loading workspace" />
+      ) : (
+        <>
+      <Panel
+        eyebrow="Tenant"
+        title="Organization"
+        action={<StatusBadge tone={organizationId ? "confirmed" : "pending"}>{organizationId ? "Selected" : "Selection required"}</StatusBadge>}
+        className="organization-panel"
+      >
         <label>
           Selected organization
           <select value={organizationId} onChange={(event) => loadData(event.target.value)}>
@@ -152,51 +164,51 @@ export default function DashboardPage() {
           New organization name
           <input value={orgName} onChange={(event) => setOrgName(event.target.value)} />
         </label>
-        <button onClick={createOrganization}>Create organization</button>
-      </section>
+        <Button onClick={createOrganization}>Create organization</Button>
+      </Panel>
 
-      {status && <p className="status">{status}</p>}
+      {status && <p className="status-message" role="status">{status}</p>}
 
-      <div className="grid">
-        <section className="card">
-          <h2>Twilio integration</h2>
+      <div className="integration-grid">
+        <Panel eyebrow="Communication" title="Twilio integration">
           <label>Account SID<input value={twilio.accountSid} onChange={(event) => setTwilio({ ...twilio, accountSid: event.target.value })} /></label>
           <label>API Key SID<input value={twilio.apiKeySid} onChange={(event) => setTwilio({ ...twilio, apiKeySid: event.target.value })} /></label>
           <label>API Key Secret<input type="password" value={twilio.apiKeySecret} onChange={(event) => setTwilio({ ...twilio, apiKeySecret: event.target.value })} /></label>
           <label>Webhook signing secret<input type="password" value={twilio.webhookSigningSecret} onChange={(event) => setTwilio({ ...twilio, webhookSigningSecret: event.target.value })} /></label>
           <label>Mode<select value={twilio.mode} onChange={(event) => setTwilio({ ...twilio, mode: event.target.value })}><option value="production">Production</option><option value="demo">Demo</option></select></label>
-          <div className="grid">
-            <button onClick={() => integrationAction("twilio", "connect")}>Connect</button>
-            <button className="secondary" onClick={() => integrationAction("twilio", "verify")}>Verify</button>
-            <button className="secondary" onClick={() => integrationAction("twilio", "disconnect")}>Disconnect</button>
+          <div className="button-row">
+            <Button onClick={() => integrationAction("twilio", "connect")}>Connect</Button>
+            <Button variant="secondary" onClick={() => integrationAction("twilio", "verify")}>Verify</Button>
+            <Button variant="ghost" onClick={() => integrationAction("twilio", "disconnect")}>Disconnect</Button>
           </div>
-        </section>
+        </Panel>
 
-        <section className="card">
-          <h2>Gemini integration</h2>
+        <Panel eyebrow="Intelligence" title="Gemini integration">
           <label>Gemini API key<input type="password" value={geminiKey} onChange={(event) => setGeminiKey(event.target.value)} /></label>
           <label>Mode<select value={geminiMode} onChange={(event) => setGeminiMode(event.target.value)}><option value="production">Production</option><option value="demo">Demo</option></select></label>
-          <div className="grid">
-            <button onClick={() => integrationAction("gemini", "connect")}>Connect</button>
-            <button className="secondary" onClick={() => integrationAction("gemini", "verify")}>Verify</button>
-            <button className="secondary" onClick={() => integrationAction("gemini", "disconnect")}>Disconnect</button>
+          <div className="button-row">
+            <Button onClick={() => integrationAction("gemini", "connect")}>Connect</Button>
+            <Button variant="secondary" onClick={() => integrationAction("gemini", "verify")}>Verify</Button>
+            <Button variant="ghost" onClick={() => integrationAction("gemini", "disconnect")}>Disconnect</Button>
           </div>
-        </section>
+        </Panel>
       </div>
 
-      <section className="card">
-        <h2>Trigger outbound call</h2>
-        <div className="grid">
+      <Panel eyebrow="Action" title="Trigger outbound call">
+        <div className="form-grid">
           <label>Lead ID<input value={leadId} onChange={(event) => setLeadId(event.target.value)} /></label>
           <label>From phone number<input value={fromPhoneNumber} onChange={(event) => setFromPhoneNumber(event.target.value)} placeholder="+420..." /></label>
           <label>Idempotency key<input value={idempotencyKey} onChange={(event) => setIdempotencyKey(event.target.value)} /></label>
         </div>
-        <button onClick={triggerCall}>Request call</button>
-      </section>
+        <Button onClick={triggerCall}>Request call</Button>
+      </Panel>
 
-      <section className="card">
-        <h2>Leads</h2>
-        <table className="table">
+      <Panel eyebrow="Records" title="Leads">
+        {leads.length === 0 ? (
+          <EmptyState title="No leads in this workspace" description="Leads created by the voice system will appear here." />
+        ) : (
+        <div className="table-wrap">
+        <table className="data-table">
           <thead><tr><th>Name</th><th>Phone</th><th>Status</th><th>Consent</th></tr></thead>
           <tbody>{leads.map((lead) => (
             <tr key={lead.id}>
@@ -207,11 +219,16 @@ export default function DashboardPage() {
             </tr>
           ))}</tbody>
         </table>
-      </section>
+        </div>
+        )}
+      </Panel>
 
-      <section className="card">
-        <h2>Calls</h2>
-        <table className="table">
+      <Panel eyebrow="History" title="Calls">
+        {calls.length === 0 ? (
+          <EmptyState title="No calls recorded" description="Call activity for the selected organization will appear here." />
+        ) : (
+        <div className="table-wrap">
+        <table className="data-table">
           <thead><tr><th>Call SID</th><th>Language</th><th>Status</th><th>Created</th></tr></thead>
           <tbody>{calls.map((call) => (
             <tr key={call.id}>
@@ -222,7 +239,11 @@ export default function DashboardPage() {
             </tr>
           ))}</tbody>
         </table>
-      </section>
-    </main>
+        </div>
+        )}
+      </Panel>
+        </>
+      )}
+    </AppShell>
   );
 }

@@ -29,9 +29,17 @@ export default function LoginPage() {
   }
 
   return (
-    <main>
-      <div className="card" style={{ maxWidth: 460, margin: "80px auto" }}>
-        <h1>Leadpulse AI</h1>
+    <main className="auth-page">
+      <section className="auth-card" aria-labelledby="auth-title">
+        <div className="auth-brand">
+          <span className="brand__mark" aria-hidden="true"><span /></span>
+          <div>
+            <strong>LEADPULSE</strong>
+            <span>AI OPERATIONS</span>
+          </div>
+        </div>
+        <p className="auth-card__eyebrow">Secure workspace</p>
+        <h1 id="auth-title">Enter the control room</h1>
         <label>
           Email
           <input value={email} onChange={(event) => setEmail(event.target.value)} type="email" />
@@ -44,12 +52,12 @@ export default function LoginPage() {
             type="password"
           />
         </label>
-        <div className="grid">
-          <button onClick={signIn}>Sign in</button>
-          <button className="secondary" onClick={signUp}>Sign up</button>
+        <div className="auth-actions">
+          <button className="button button--primary" onClick={signIn}>Sign in</button>
+          <button className="button button--secondary" onClick={signUp}>Sign up</button>
         </div>
-        {status && <p className="status">{status}</p>}
-      </div>
+        {status && <p className="status-message" role="status">{status}</p>}
+      </section>
     </main>
   );
 }
