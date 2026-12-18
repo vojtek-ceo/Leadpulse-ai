@@ -9,6 +9,17 @@ import { verifyTwilioCredentials } from "./twilio.js";
 import { verifyGeminiCapability } from "./gemini.js";
 import { localeSchema, voiceSchema } from "./validators.js";
 import { log } from "./logger.js";
+import {
+  createTwilioClient,
+  getActiveTwilioIntegration,
+  getTwilioWebhookSecret,
+  mapTwilioCallStatus,
+  requestHash,
+  nextSafeCallStatus,
+  validateTwilioSignature,
+  xmlEscape,
+} from "./telephony.js";
+import { e164Schema } from "./validators.js";
 
 const config = loadConfig();
 const supabase = createSupabaseClients(config);
@@ -16,6 +27,7 @@ const supabase = createSupabaseClients(config);
 const app = express();
 app.disable("x-powered-by");
 app.use(express.json({ limit: "256kb" }));
+app.use(express.urlencoded({ extended: false }));
 
 app.get("/health", (_req, res) => {
   res.json({
@@ -363,6 +375,402 @@ app.post("/api/integrations/gemini/disconnect", async (req, res) => {
   });
 
   res.json({ status: "disconnected", provider: "gemini", mode });
+});
+
+const triggerCallSchema = z.object({
+  leadId: z.string().uuid(),
+  fromPhoneNumber: e164Schema.optional(),
+  language: localeSchema.optional(),
+  voice: voiceSchema.optional(),
+  triggerType: z.enum(["marketing", "callback"]).default("marketing"),
+  callbackPurpose: z.string().trim().min(1).max(240).optional(),
+  scheduledCallbackAt: z.iso.datetime().optional(),
+});
+
+app.post("/api/leads/trigger-call", async (req, res) => {
+  const resolved = await resolveOrganization(req, config, supabase.authenticated);
+  requireIntegrationAdmin(resolved.role);
+  if (config.ENABLE_OUTBOUND_CALLS !== "true") {
+    throw new HttpError(403, "Outbound calls are disabled");
+  }
+
+  const parsed = triggerCallSchema.safeParse(req.body);
+  if (!parsed.success) throw new HttpError(400, "Invalid call trigger request");
+  const idempotencyKey = req.header("idempotency-key")?.trim();
+  if (!idempotencyKey || idempotencyKey.length > 128) {
+    throw new HttpError(400, "Idempotency-Key header is required");
+  }
+
+  const hash = requestHash({
+    organizationId: resolved.organizationId,
+    leadId: parsed.data.leadId,
+    triggerType: parsed.data.triggerType,
+    callbackPurpose: parsed.data.callbackPurpose ?? null,
+    scheduledCallbackAt: parsed.data.scheduledCallbackAt ?? null,
+  });
+
+  const { data: existingKey, error: existingError } = await supabase.service
+    .from("call_idempotency_keys")
+    .select("*")
+    .eq("organization_id", resolved.organizationId)
+    .eq("idempotency_key", idempotencyKey)
+    .maybeSingle();
+  if (existingError) throw new HttpError(500, "Could not reconcile call request");
+  if (existingKey) {
+    if (existingKey.request_hash !== hash) {
+      throw new HttpError(409, "Idempotency key was already used for a different request");
+    }
+    if (existingKey.state === "completed") {
+      res.json(existingKey.response_json);
+      return;
+    }
+
+    if (existingKey.call_id) {
+      const { data: existingCall } = await supabase.service
+        .from("calls")
+        .select("call_sid, status")
+        .eq("id", existingKey.call_id)
+        .eq("organization_id", resolved.organizationId)
+        .maybeSingle();
+      if (existingCall?.call_sid) {
+        const mode = resolved.isDemo ? "demo" : "production";
+        const integration = await getActiveTwilioIntegration(
+          supabase.service,
+          resolved.organizationId,
+          mode,
+        );
+        if (!integration) {
+          throw new HttpError(409, "Call is ambiguous; reconcile Twilio credentials before retry");
+        }
+        try {
+          const twilioCall = await createTwilioClient(integration, config)
+            .calls(existingCall.call_sid)
+            .fetch();
+          const reconciled = ["completed", "failed", "busy", "no-answer", "canceled"]
+            .includes(twilioCall.status)
+            ? twilioCall.status
+            : "initiated";
+          await supabase.service
+            .from("calls")
+            .update({
+              call_sid: twilioCall.sid,
+              status: reconciled,
+              duration_sec: Number(twilioCall.duration || 0),
+            })
+            .eq("id", existingKey.call_id)
+            .eq("organization_id", resolved.organizationId);
+          await supabase.service
+            .from("call_idempotency_keys")
+            .update({ state: "completed", response_json: existingKey.response_json })
+            .eq("id", existingKey.id);
+          res.json(existingKey.response_json);
+          return;
+        } catch {
+          throw new HttpError(409, "Call remains ambiguous; reconcile with Twilio before retry");
+        }
+      }
+    }
+    throw new HttpError(existingKey.state === "failed" ? 502 : 409,
+      existingKey.state === "failed"
+        ? "Previous call attempt failed"
+        : "Call remains ambiguous; reconcile with Twilio before retry");
+  }
+
+  const { data: lead, error: leadError } = await supabase.service
+    .from("leads")
+    .select("*")
+    .eq("id", parsed.data.leadId)
+    .eq("organization_id", resolved.organizationId)
+    .maybeSingle();
+  if (leadError) throw new HttpError(500, "Could not load lead");
+  if (!lead) throw new HttpError(404, "Lead not found");
+  if (!lead.phone) throw new HttpError(400, "Lead does not have a phone number");
+  const phone = e164Schema.safeParse(lead.phone);
+  if (!phone.success) throw new HttpError(400, "Lead phone number must use E.164 format");
+
+  if (lead.consent_status === "do_not_call" || lead.status === "Do Not Call") {
+    throw new HttpError(403, "Lead is opted out");
+  }
+  if (lead.consent_status === "unknown") {
+    throw new HttpError(403, "Lead consent status is unknown");
+  }
+  if (parsed.data.triggerType === "marketing" && lead.consent_status !== "granted") {
+    throw new HttpError(403, "Marketing call requires granted consent");
+  }
+  if (parsed.data.triggerType === "callback") {
+    if (lead.consent_status !== "callback_requested") {
+      throw new HttpError(403, "Callback trigger requires callback_requested consent");
+    }
+    if (!parsed.data.callbackPurpose || !parsed.data.scheduledCallbackAt) {
+      throw new HttpError(400, "Callback purpose and scheduled time are required");
+    }
+    if (lead.callback_purpose !== parsed.data.callbackPurpose ||
+        lead.scheduled_callback_at !== parsed.data.scheduledCallbackAt) {
+      throw new HttpError(403, "Callback request does not match lead consent");
+    }
+  }
+
+  const language = parsed.data.language ?? "en-US";
+  const voice = parsed.data.voice;
+  const { data: agent } = await supabase.service
+    .from("agent_configs")
+    .select("voice, welcome_greeting")
+    .eq("organization_id", resolved.organizationId)
+    .eq("language", language)
+    .eq("is_active", true)
+    .maybeSingle();
+  const selectedVoice = voice ?? agent?.voice;
+  if (selectedVoice) voiceSchema.parse(selectedVoice);
+
+  const mode = resolved.isDemo ? "demo" : "production";
+  const integration = await getActiveTwilioIntegration(
+    supabase.service,
+    resolved.organizationId,
+    mode,
+  );
+  if (!integration) {
+    throw new HttpError(422, `No active ${mode} Twilio integration`);
+  }
+
+  const { data: call, error: callError } = await supabase.service
+    .from("calls")
+    .insert({
+      organization_id: resolved.organizationId,
+      lead_id: lead.id,
+      call_sid: null,
+      language,
+      status: "initiated",
+      is_demo: resolved.isDemo,
+    })
+    .select("id")
+    .single();
+  if (callError) throw new HttpError(500, "Could not initialize call");
+
+  const { data: keyRow, error: keyError } = await supabase.service
+    .from("call_idempotency_keys")
+    .insert({
+      organization_id: resolved.organizationId,
+      idempotency_key: idempotencyKey,
+      lead_id: lead.id,
+      call_id: call.id,
+      request_hash: hash,
+      state: "in_progress",
+      response_json: {},
+    })
+    .select("id")
+    .maybeSingle();
+  if (keyError || !keyRow) {
+    throw new HttpError(409, "Could not reserve idempotency key; reconcile before retry");
+  }
+
+  if (!config.PUBLIC_VOICE_URL) {
+    await supabase.service
+      .from("call_idempotency_keys")
+      .update({ state: "failed", response_json: { error: "PUBLIC_VOICE_URL is not configured" } })
+      .eq("id", keyRow.id);
+    throw new HttpError(500, "PUBLIC_VOICE_URL is not configured");
+  }
+
+  const twimlParams = new URLSearchParams({
+    organizationId: resolved.organizationId,
+    callId: call.id,
+    language,
+  });
+  if (selectedVoice) twimlParams.set("voice", selectedVoice);
+  const twimlUrl = `${config.PUBLIC_VOICE_URL.replace(/\/$/, "")}/twiml?${twimlParams.toString()}`;
+  const statusUrl = `${config.PUBLIC_VOICE_URL.replace(/\/$/, "")}/webhooks/twilio/status`;
+  const fromNumber = parsed.data.fromPhoneNumber;
+  if (!fromNumber) {
+    await supabase.service
+      .from("calls")
+      .update({ status: "failed", error_message: "fromPhoneNumber required" })
+      .eq("id", call.id)
+      .eq("organization_id", resolved.organizationId);
+    await supabase.service
+      .from("call_idempotency_keys")
+      .update({ state: "failed", response_json: { error: "fromPhoneNumber required" } })
+      .eq("id", keyRow.id);
+    throw new HttpError(400, "fromPhoneNumber is required");
+  }
+
+  try {
+    const twilioCall = await createTwilioClient(integration, config).calls.create({
+      to: phone.data,
+      from: fromNumber,
+      url: twimlUrl,
+      method: "POST",
+      statusCallback: statusUrl,
+      statusCallbackMethod: "POST",
+      statusCallbackEvent: ["initiated", "ringing", "answered", "completed"],
+    });
+    await supabase.service
+      .from("calls")
+      .update({ call_sid: twilioCall.sid, status: "ringing" })
+      .eq("id", call.id)
+      .eq("organization_id", resolved.organizationId);
+    const response = {
+      status: "initiated",
+      organizationId: resolved.organizationId,
+      leadId: lead.id,
+      callId: call.id,
+      callSid: twilioCall.sid,
+    };
+    await supabase.service
+      .from("call_idempotency_keys")
+      .update({ state: "completed", response_json: response })
+      .eq("id", keyRow.id);
+    res.status(202).json(response);
+  } catch (error) {
+    await supabase.service
+      .from("calls")
+      .update({
+        status: "failed",
+        error_message: "Twilio call creation failed",
+      })
+      .eq("id", call.id)
+      .eq("organization_id", resolved.organizationId);
+    await supabase.service
+      .from("call_idempotency_keys")
+      .update({
+        state: "ambiguous",
+        response_json: { error: "Twilio call creation outcome is ambiguous" },
+      })
+      .eq("id", keyRow.id);
+    log("error", "outbound_call_creation_ambiguous", {
+      organizationId: resolved.organizationId,
+      callId: call.id,
+      reason: error instanceof Error ? error.message : "Unknown Twilio error",
+    });
+    throw new HttpError(502, "Twilio call outcome is ambiguous; reconcile before retry");
+  }
+});
+
+app.post("/twiml", async (req, res) => {
+  const organizationId = typeof req.body.organizationId === "string"
+    ? req.body.organizationId
+    : typeof req.query.organizationId === "string"
+      ? req.query.organizationId
+      : "";
+  const callId = typeof req.body.callId === "string"
+    ? req.body.callId
+    : typeof req.query.callId === "string"
+      ? req.query.callId
+      : "";
+  if (!organizationId || !callId) throw new HttpError(400, "Missing TwiML call context");
+
+  const { data: call, error } = await supabase.service
+    .from("calls")
+    .select("id, organization_id, language, is_demo")
+    .eq("id", callId)
+    .eq("organization_id", organizationId)
+    .maybeSingle();
+  if (error) throw new HttpError(500, "Could not resolve call");
+  if (!call) throw new HttpError(404, "Call not found");
+
+  const mode = call.is_demo ? "demo" : "production";
+  const integration = await getActiveTwilioIntegration(
+    supabase.service,
+    organizationId,
+    mode,
+  );
+  if (!integration) throw new HttpError(422, "Twilio integration unavailable");
+  const signingSecret = getTwilioWebhookSecret(integration, config);
+  const signatureUrl = `${config.PUBLIC_VOICE_URL?.replace(/\/$/, "") ?? ""}${req.originalUrl}`;
+  if (!config.PUBLIC_VOICE_URL ||
+      !validateTwilioSignature(signingSecret, req.header("x-twilio-signature"), signatureUrl, req.body)) {
+    throw new HttpError(403, "Invalid Twilio signature");
+  }
+
+  const language = typeof req.query.language === "string"
+    ? req.query.language
+    : typeof req.body.language === "string"
+      ? req.body.language
+      : call.language;
+  const voice = typeof req.query.voice === "string"
+    ? req.query.voice
+    : typeof req.body.voice === "string"
+      ? req.body.voice
+      : "Polly.Matthew-Neural";
+  let validatedLanguage: string;
+  let validatedVoice: string;
+  try {
+    validatedLanguage = localeSchema.parse(language);
+    validatedVoice = voiceSchema.parse(voice);
+  } catch {
+    throw new HttpError(400, "Unsupported language or voice");
+  }
+
+  const welcomeGreeting = typeof req.body.welcomeGreeting === "string"
+    ? req.body.welcomeGreeting
+    : "Hello. How can I help you today?";
+  const relayUrl = `${config.PUBLIC_VOICE_URL!.replace(/^http/, "ws").replace(/\/$/, "")}/conversation-relay`;
+  const xml = [
+    '<?xml version="1.0" encoding="UTF-8"?>',
+    "<Response>",
+    "<Connect>",
+    `<ConversationRelay url="${xmlEscape(relayUrl)}" language="${xmlEscape(validatedLanguage)}" voice="${xmlEscape(validatedVoice)}" welcomeGreeting="${xmlEscape(welcomeGreeting)}">`,
+    `<Parameter name="organizationId" value="${xmlEscape(organizationId)}"/>`,
+    `<Parameter name="callId" value="${xmlEscape(callId)}"/>`,
+    "</ConversationRelay>",
+    "</Connect>",
+    "</Response>",
+  ].join("");
+
+  res.type("text/xml").send(xml);
+});
+
+app.post("/webhooks/twilio/status", async (req, res) => {
+  const callSid = typeof req.body.CallSid === "string" ? req.body.CallSid : "";
+  if (!callSid) throw new HttpError(400, "CallSid is required");
+
+  const { data: call, error } = await supabase.service
+    .from("calls")
+    .select("id, organization_id, status, is_demo")
+    .eq("call_sid", callSid)
+    .maybeSingle();
+  if (error) throw new HttpError(500, "Could not resolve call");
+  if (!call) throw new HttpError(404, "Call not found");
+
+  const mode = call.is_demo ? "demo" : "production";
+  const integration = await getActiveTwilioIntegration(
+    supabase.service,
+    call.organization_id,
+    mode,
+  );
+  if (!integration) throw new HttpError(422, "Twilio integration unavailable");
+  const signingSecret = getTwilioWebhookSecret(integration, config);
+  const signatureUrl = `${config.PUBLIC_VOICE_URL?.replace(/\/$/, "") ?? ""}${req.originalUrl}`;
+  if (!config.PUBLIC_VOICE_URL ||
+      !validateTwilioSignature(signingSecret, req.header("x-twilio-signature"), signatureUrl, req.body)) {
+    throw new HttpError(403, "Invalid Twilio signature");
+  }
+
+  const twilioStatus = typeof req.body.CallStatus === "string"
+    ? req.body.CallStatus
+    : "";
+  const mappedStatus = mapTwilioCallStatus(twilioStatus);
+  if (!mappedStatus) {
+    res.sendStatus(204);
+    return;
+  }
+  const nextStatus = nextSafeCallStatus(call.status, mappedStatus);
+  if (!nextStatus) {
+    res.sendStatus(204);
+    return;
+  }
+
+  const durationSec = typeof req.body.CallDuration === "string"
+    ? Number(req.body.CallDuration)
+    : null;
+  const update: Record<string, unknown> = { status: nextStatus };
+  if (Number.isFinite(durationSec)) update.duration_sec = durationSec;
+
+  await supabase.service
+    .from("calls")
+    .update(update)
+    .eq("id", call.id)
+    .eq("organization_id", call.organization_id);
+  res.sendStatus(204);
 });
 
 app.get("/api/organizations/:organizationId/agent-config", async (req, res) => {
